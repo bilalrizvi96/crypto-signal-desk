@@ -102,6 +102,9 @@ class LiveCfg:
     # modes allowed to send exchange orders; scalp stays paper-only until it
     # proves itself (5 wins in its first 24 practice trades)
     modes: list[str] = field(default_factory=lambda: ["swing", "position"])
+    # small coins lost money in backtests (swing -0.02R vs +0.25R on the top
+    # coins); keep exchange orders to the large-cap bucket
+    large_caps_only: bool = True
 
 
 @dataclass

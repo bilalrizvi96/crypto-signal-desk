@@ -131,6 +131,7 @@ class LiveTrader:
         spot = self.cfg.market_type not in ("swap", "future")
         with self._lock:
             return (sig.action == "enter" and sig.mode in self.cfg.modes
+                    and not (self.cfg.large_caps_only and getattr(sig, "bucket", "large") != "large")
                     and not (spot and sig.direction == "short")
                     and sig.symbol not in self.open_symbols
                     and len(self.open_symbols) < self.risk.max_open_positions)
@@ -155,6 +156,8 @@ class LiveTrader:
             return reject(f"signal action is '{sig.action}', not 'enter'")
         if sig.mode not in self.cfg.modes:
             return reject(f"{sig.mode} trades are paper-only (live.modes: {', '.join(self.cfg.modes)})")
+        if self.cfg.large_caps_only and getattr(sig, "bucket", "large") != "large":
+            return reject("small coins are paper-only (live.large_caps_only)")
         # on spot a "sell" just dumps coins you already hold; it can't open a short
         if sig.direction == "short" and self.cfg.market_type not in ("swap", "future"):
             return reject("short signals need market_type swap; spot can only buy")
@@ -192,6 +195,16 @@ class LiveTrader:
             min_amount = (market.get("limits", {}).get("amount") or {}).get("min")
             if min_amount and amount < min_amount:
                 return reject(f"amount {amount} below exchange minimum {min_amount}")
+            # a small account makes small orders: check them here rather than
+            # let the exchange bounce them (Binance spot wants about $5 a order)
+            cost = amount * sig.entry
+            min_cost = (market.get("limits", {}).get("cost") or {}).get("min")
+            if min_cost and cost < min_cost:
+                return reject(f"order ${cost:.2f} is below the exchange minimum ${min_cost:g}")
+            if side == "buy":
+                free = float((self.exchange.fetch_balance().get("free") or {}).get(market["quote"]) or 0.0)
+                if cost > free:
+                    return reject(f"not enough {market['quote']}: order ${cost:.2f}, free ${free:.2f}")
 
             order = self.exchange.create_order(
                 sig.symbol, self.cfg.order_type, side, amount

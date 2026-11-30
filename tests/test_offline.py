@@ -634,6 +634,48 @@ def test_config_and_gating():
         rec2 = trader2.submit(scalp_long)
         check("scalp trades never reach the exchange", rec2.status == "rejected"
               and "paper-only" in rec2.reason and trader2.wants(scalp_long) is False, rec2.reason[:60])
+        small_long = SimpleNamespace(symbol="WLD/USDT", direction="long", action="enter", mode="swing",
+                                     bucket="small", position_size_units=10, entry=1.0, stop=0.9,
+                                     targets=[1.1, 1.2])
+        rec3 = trader2.submit(small_long)
+        check("small coins never reach the exchange", rec3.status == "rejected"
+              and "small coins" in rec3.reason and trader2.wants(small_long) is False, rec3.reason[:60])
+
+        # an armed trader on a fake exchange: the checks a $100 account needs
+        class FakeEx:
+            def __init__(self, free):
+                self.free, self.orders = free, []
+            def market(self, sym):
+                return {"base": sym.split("/")[0], "quote": "USDT",
+                        "limits": {"amount": {"min": 0.0001}, "cost": {"min": 5.0}}}
+            def amount_to_precision(self, sym, a): return f"{a:.6f}"
+            def price_to_precision(self, sym, p): return f"{p:.4f}"
+            def market_id(self, sym): return sym.replace("/", "")
+            def fetch_balance(self): return {"free": {"USDT": self.free, "BTC": 0.0}}
+            def create_order(self, *a, **k):
+                self.orders.append(a)
+                return {"id": "1", "average": 100.0}
+            def privatePostOrderListOco(self, params):
+                self.orders.append(("OCO", params))
+        armed_cfg = LiveCfg(enabled=True, dry_run=False)
+        armed = LiveTrader(armed_cfg, cfg.risk)
+        armed.log_path = Path("/tmp/csd_test_orders.jsonl")
+        armed.exchange = FakeEx(free=100.0)
+        check("the fake trader is armed", armed.is_armed())
+        big = dict(symbol="BTC/USDT", direction="long", action="enter", mode="swing", bucket="large",
+                   entry=100.0, stop=95.0, targets=[105.0, 110.0])
+        tiny = armed.submit(SimpleNamespace(**big, position_size_units=0.03))      # $3
+        check("an order under the exchange minimum is refused here",
+              tiny.status == "rejected" and "minimum" in tiny.reason and not armed.exchange.orders, tiny.reason)
+        armed.exchange = FakeEx(free=10.0)
+        broke = armed.submit(SimpleNamespace(**big, position_size_units=0.3))      # $30, $10 free
+        check("an order bigger than the free USDT is refused here",
+              broke.status == "rejected" and "not enough USDT" in broke.reason and not armed.exchange.orders,
+              broke.reason)
+        armed.exchange = FakeEx(free=100.0)
+        ok = armed.submit(SimpleNamespace(**big, position_size_units=0.3))
+        check("a valid order is sent with its stop and target",
+              ok.status == "sent" and any(o[0] == "OCO" for o in armed.exchange.orders), ok.reason)
         trader2.log_path.unlink(missing_ok=True)
     finally:
         LiveTrader._init_exchange = real_init
