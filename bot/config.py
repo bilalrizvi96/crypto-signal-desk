@@ -131,6 +131,7 @@ class HistoryCfg:
     """Before a trade opens, replay the same setup over the coin's own recent
     bars and simulate today's trade from them (see history.py)."""
     enabled: bool = True
+    background: bool = True            # never make a scan wait; a setup trades once its check lands
     required: bool = True              # a failed check (an error) skips the trade
     min_samples: int = 3               # past setups needed before their record can block a trade
     lookback_bars: int = 1000          # entry-timeframe bars replayed (Binance's max per request)

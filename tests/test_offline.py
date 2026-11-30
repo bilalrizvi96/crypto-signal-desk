@@ -417,6 +417,7 @@ def test_scan():
     cfg.paper_enabled = True
     cfg.live.enabled = False
     cfg.ai.enabled = False         # the AI gate has its own section below
+    cfg.history.background = False # checks finish inside the scan, so it can trade at once
 
     real_md = scanner_mod.MarketData
     scanner_mod.MarketData = FakeMarketData
@@ -796,6 +797,7 @@ def _ai_scanner(fake, tmp, **ai_overrides):
     cfg = Config()
     cfg.news.enabled = False
     cfg.live.enabled = False
+    cfg.history.background = False
     for k, v in ai_overrides.items():
         setattr(cfg.ai, k, v)
     real_md = scanner_mod.MarketData
@@ -968,6 +970,17 @@ def test_history():
               "breakeven_pct", "timeout_pct")) - 100) < 0.5)
         again = hc.check(sig, frames, cfg.swing)
         check("a check is cached until a new bar prints", again is out)
+        import time as _t
+        bg = HistoryChecker(cfg.history, cfg.risk, background=True)
+        first = bg.check(sig, frames, cfg.swing)
+        check("in the background, a new check reads 'checking' and cannot trade",
+              first["state"] == "checking" and first["pass"] is False)
+        end = _t.time() + 60
+        while bg._pending and _t.time() < end:
+            _t.sleep(0.05)
+        done = bg.check(sig, frames, cfg.swing)
+        check("the background result lands for the next scan",
+              done["state"] in ("passed", "blocked") and done["history"] == out["history"])
     else:
         check("synthetic uptrend produced a long for the replay test", False, sig.direction)
 

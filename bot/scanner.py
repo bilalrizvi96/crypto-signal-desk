@@ -53,7 +53,8 @@ class Scanner:
         self.paper = PaperBroker(cfg.risk) if cfg.paper_enabled else None
         self.live = LiveTrader(cfg.live, cfg.risk) if cfg.live.enabled else None
         self.ai = AIReviewer(cfg.ai) if cfg.ai.enabled else None
-        self.history = HistoryChecker(cfg.history, cfg.risk) if cfg.history.enabled else None
+        self.history = (HistoryChecker(cfg.history, cfg.risk, background=cfg.history.background)
+                        if cfg.history.enabled else None)
         self.settings = DeskSettings(cfg)
         self.users = None          # UserBooks, attached by the server (it owns the storage)
         self.last_prices: dict[str, float] = {}

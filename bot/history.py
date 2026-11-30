@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import random
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 
@@ -63,21 +64,35 @@ def play_out(bars, direction: str, entry: float, stop: float, targets: list[floa
 
 
 class HistoryChecker:
-    def __init__(self, cfg: HistoryCfg, risk: RiskCfg):
+    def __init__(self, cfg: HistoryCfg, risk: RiskCfg, background: bool = False):
+        """background=True runs checks on a worker thread, so a scan never
+        waits for one: until it lands the signal reads "checking" and cannot
+        trade. A slow host (Render's free CPU) would otherwise sit on its
+        first scan for many minutes."""
         self.cfg = cfg
         self.risk = risk
         self._lock = threading.Lock()
         self._cache: dict[tuple, dict] = {}
+        self._pending: set[tuple] = set()
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="history") if background else None
 
     def check(self, sig, frames: dict[str, pd.DataFrame], mode_cfg: ModeCfg) -> dict:
-        """The check for a fired signal; cached until a new entry bar prints."""
-        entry_df = frames["entry"]
-        key = (sig.symbol, sig.mode, sig.direction, entry_df.index[-1],
-               round(sig.entry, 10), round(sig.stop, 10))
+        """The check for a fired signal; cached until a new entry bar prints
+        (the replay only changes when a bar closes)."""
+        key = (sig.symbol, sig.mode, sig.direction, frames["entry"].index[-1])
         with self._lock:
             hit = self._cache.get(key)
-        if hit:
-            return hit
+            if hit:
+                return hit
+            if self._pool is not None:
+                if key not in self._pending:
+                    self._pending.add(key)
+                    self._pool.submit(self._run_and_store, key, sig, frames, mode_cfg)
+                return {"state": "checking", "pass": False,
+                        "reason": "checking how this setup did on this coin before"}
+        return self._run_and_store(key, sig, frames, mode_cfg)
+
+    def _run_and_store(self, key, sig, frames, mode_cfg) -> dict:
         try:
             out = self._run(sig, frames, mode_cfg)
         except Exception as exc:                     # never let a check crash a scan
@@ -87,6 +102,7 @@ class HistoryChecker:
             if len(self._cache) > 500:
                 self._cache.clear()
             self._cache[key] = out
+            self._pending.discard(key)
         return out
 
     # ------------------------------------------------------------------ run

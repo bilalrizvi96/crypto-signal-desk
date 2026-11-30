@@ -866,6 +866,9 @@ function card(s, exchange){
 function histBlock(s, opts){
   const h=s.history||{}; opts=opts||{};
   if(!h.state) return "";
+  if(h.state==="checking") return `<div class="ai-box reviewing" style="margin-bottom:6px" role="status">
+    <div class="ai-h"><span><span class="ai-dot" aria-hidden="true"></span>Checking this coin's history…</span></div>
+    <div class="ai-s">Replaying how this setup did on ${esc(s.base)} before. It can't trade until this passes.</div></div>`;
   if(h.state==="error") return `<div class="ai-box error" style="margin-bottom:6px"><div class="ai-h">History check failed — trade skipped</div>
     <div class="ai-s">${esc(h.reason||"")}</div></div>`;
   const H=h.history||{}, M=h.sim||{}, ok=h.state==="passed";
