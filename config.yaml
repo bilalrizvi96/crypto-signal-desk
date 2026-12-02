@@ -9,8 +9,8 @@ universe:
   quote: USDT
 
   # Which coins get scanned. Ranked by 24h quote volume on the venue.
-  large_cap_top: 12          # top 12 by volume = the "large" bucket
-  small_cap_from: 25         # the "small" bucket is drawn from ranks 25–90
+  large_cap_top: 40          # top N by 24h volume = "large"; volume and spread filters still apply
+  small_cap_from: 41         # the "small" bucket is drawn from ranks 41–90
   small_cap_to: 90
   small_cap_count: 10        # …and capped at 10 so a scan stays quick
 

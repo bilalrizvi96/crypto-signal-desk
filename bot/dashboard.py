@@ -538,6 +538,38 @@ function walletPlan(s){
           targets:(s.targets||[]).map(gain)};
 }
 
+/* ---------- leverage: size by risk, then pick leverage ---------- */
+const MAINT_MARGIN=0.005;     // ~0.5% maintenance margin on Binance USDⓈ-M for small positions
+function levPlan(s, plan){
+  if(!plan) return null;
+  const d=Math.abs(s.entry-s.stop)/s.entry;       // stop distance as a fraction of price
+  if(!d) return null;
+  const size=plan.needed;                         // the position whose stop-out costs exactly the risk budget
+  const safeMax=Math.max(1,Math.min(20,Math.floor(1/(2*d+MAINT_MARGIN))));   // liquidation ≥ 2× the stop away
+  const need=Math.max(1,Math.ceil(size/wallet.balance));
+  const full=wallet.balance*Math.min(50,Math.max(need,20));   // what "all-in at high leverage" would mean
+  return {d, size, need, safeMax, ok:need<=safeMax, margin:size/need,
+          liq:Math.max(0,1/need-MAINT_MARGIN), allIn:full, allInLoss:Math.min(wallet.balance, full*d)};
+}
+function levBlock(s, plan){
+  const L=levPlan(s, plan);
+  if(!L) return "";
+  const pct=v=>(v*100).toFixed(v<0.1?2:1)+"%";
+  return `<div class="mine" style="margin-top:8px"><div style="font-weight:600;margin-bottom:2px">If you use leverage</div>
+    <table class="lv">
+      <tr><td>Position for your ${wallet.risk}% risk</td><td>${fmtUsd(L.size)}</td></tr>
+      <tr><td>Leverage needed</td><td>${L.need===1?"none — it fits your balance":`${L.need}× (margin ${fmtUsd(L.margin)})`}</td></tr>
+      <tr><td>Safest maximum</td><td>${L.safeMax}× <span class="pp-sub">liquidation stays 2× farther than the stop</span></td></tr>
+      ${L.need>1?`<tr><td>Liquidation at ${L.need}×</td><td>≈ ${pct(L.liq)} away · stop ${pct(L.d)}</td></tr>`:""}
+    </table>
+    ${L.ok?"":`<div class="chance-note" style="color:#ffb694;margin-top:4px">This stop is too far for your balance:
+      the leverage it needs would put liquidation near the stop. Skip it or lower your risk %.</div>`}
+    <div class="chance-note" style="margin-top:4px">Leverage only changes the margin you put up — the loss at the
+      stop stays ${fmtUsd(plan.budget)} <strong>if the position is ${fmtUsd(L.size)}</strong>.
+      All-in at ${Math.round(L.allIn/wallet.balance)}× (${fmtUsd(L.allIn)}) the same stop would lose ${fmtUsd(L.allInLoss)}${L.allInLoss>=wallet.balance?", your whole balance":""}.</div>
+  </div>`;
+}
+
 /* ---------- outbound links ---------- */
 const TRADE_URLS = {
   binance: (b,q)=>`https://www.binance.com/en/trade/${b}_${q}?type=spot`,
@@ -797,7 +829,7 @@ function card(s, exchange){
         Below the ~$${MIN_ORDER_USD} minimum most exchanges accept — this order would be rejected.</div>`:""}
       ${plan.targets.length && plan.targets[0]<=0?`<div class="chance-note" style="color:#ffb694">
         At this size fees cost more than target 1 pays.</div>`:""}
-    </div>`;
+    </div>${levBlock(s, plan)}`;
   const shortNote = spotShort ? `<div class="chance-note" style="color:#ffb694">
       You can't short on a spot account — this needs futures or margin, which add liquidation risk.</div>` : "";
 
@@ -1202,7 +1234,7 @@ function detailView(a, close){
         <tr><td>If the stop is hit</td><td class="down">−${fmtUsd(plan.loss)}</td></tr>
         ${plan.targets.map((g,i)=>`<tr><td>At target ${i+1}</td><td class="${g>0?"up":"down"}">${g>0?"+":""}${fmtUsd(g)}</td></tr>`).join("")}
         <tr><td>Fees + slippage</td><td>≈ ${fmtUsd(plan.fees)}</td></tr>
-      </table></div>`;
+      </table></div>${levBlock(s, plan)}`;
 
   // same order scalp_fit() writes its reasons in; JSON key order is not guaranteed
   const factors=f?["liquidity","spread","volatility","fees","signal"]
