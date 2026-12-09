@@ -30,6 +30,16 @@ from .config import LiveCfg, RiskCfg, STATE_DIR
 log = logging.getLogger("bot.live")
 
 
+def _with_stop(sig, stop: float):
+    """A copy of the signal with a different stop."""
+    import copy, dataclasses
+    if dataclasses.is_dataclass(sig):
+        return dataclasses.replace(sig, stop=stop)
+    out = copy.copy(sig)
+    out.stop = stop
+    return out
+
+
 @dataclass
 class OrderRecord:
     ts: str
@@ -80,6 +90,7 @@ class LiveTrader:
             "paused_reason": self.paused_reason,
             "market_type": self.cfg.market_type,
             "max_leverage": self.risk.max_leverage,
+            "small_trade_leverage": self.risk.small_trade_leverage,
         }
 
     def is_armed(self) -> bool:
@@ -293,14 +304,23 @@ class LiveTrader:
             market = ex.market(sym)
             amount = float(ex.amount_to_precision(sym, amount))
             cost = amount * sig.entry
-            min_amount = (market.get("limits", {}).get("amount") or {}).get("min")
-            if min_amount and amount < min_amount:
-                return reject(f"amount {amount} below the exchange minimum {min_amount}")
-            min_cost = (market.get("limits", {}).get("cost") or {}).get("min")
-            if min_cost and cost < min_cost:
+            min_amount = (market.get("limits", {}).get("amount") or {}).get("min") or 0.0
+            min_cost = (market.get("limits", {}).get("cost") or {}).get("min") or 0.0
+            too_small = amount < min_amount or cost < min_cost
+            if too_small and not self.risk.small_trade_leverage > 1:
+                if amount < min_amount:
+                    return reject(f"amount {amount} below the exchange minimum {min_amount}")
                 return reject(f"order ${cost:.2f} is below the exchange minimum ${min_cost:g} for {sym}")
             free = float((ex.fetch_balance().get("free") or {}).get("USDT") or 0.0)
-            lev = self.leverage_for(sig.entry, sig.stop, cost, free)
+            small = None
+            if too_small:
+                small = self._small_trade(sig, amount, max(min_cost, min_amount * sig.entry), free, sym)
+                if isinstance(small, str):
+                    return reject(small)
+                sig, amount, lev = small
+                cost = amount * sig.entry
+            else:
+                lev = self.leverage_for(sig.entry, sig.stop, cost, free)
             if lev is None:
                 return reject(f"order ${cost:.2f} needs more than the safe leverage for a "
                               f"{abs(sig.entry - sig.stop) / sig.entry * 100:.1f}% stop "
@@ -310,7 +330,10 @@ class LiveTrader:
             except Exception as exc:                 # "no need to change" comes back as an error
                 if "No need to change" not in str(exc) and "-4046" not in str(exc):
                     return reject(f"could not set isolated margin: {exc}")
-            ex.set_leverage(lev, sym)
+            try:
+                ex.set_leverage(lev, sym)
+            except Exception as exc:
+                return reject(f"could not set {lev}x leverage on {sym}: {exc}")
 
             order = ex.create_order(sym, "market", side, amount)
             with self._lock:
@@ -319,6 +342,8 @@ class LiveTrader:
             rec = OrderRecord(now, sig.symbol, side, amount, fill, cost, sig.mode, "sent",
                               f"futures entry filled, {lev}x isolated",
                               exchange_id=str(order.get("id")), stop=sig.stop, targets=list(sig.targets))
+            if small:
+                sig = self._stop_inside_liquidation(sig, sym, rec)
             self._record(rec)
             log.warning("LIVE FUTURES ORDER: %s %.8g %s at %dx id=%s", side, amount, sym, lev, order.get("id"))
             if not self._place_futures_exits(sym, side, amount, sig.stop, sig.targets[-1]):
@@ -331,6 +356,56 @@ class LiveTrader:
         except Exception as exc:
             log.error("futures order failed for %s: %s", sym, exc)
             return reject(f"exchange error: {exc}")
+
+    LIQ_BUFFER = 0.002        # keep the stop this far (fraction of price) inside liquidation
+
+    def _small_trade(self, sig, amount, min_cost, free, sym):
+        """An order under the exchange minimum, opened at the minimum on
+        risk.small_trade_leverage instead: the stop moves in until the bigger
+        position still loses only the planned dollars, and never past where
+        that leverage would liquidate. Returns (signal, amount, leverage), or
+        the reason it can't."""
+        ex, lev = self.exchange, int(self.risk.small_trade_leverage)
+        risk_usd = abs(sig.entry - sig.stop) * amount
+        stop_frac = abs(sig.entry - sig.stop) / sig.entry
+        tight = 1.0 / lev - self.MAINT_MARGIN - self.LIQ_BUFFER
+        size = min_cost * 1.02 / sig.entry
+        step = float((ex.market(sym).get("precision") or {}).get("amount") or 0) or 0.0
+        new_amount = float(ex.amount_to_precision(sym, size))
+        if new_amount * sig.entry < min_cost * (1 - 1e-9) and step:
+            new_amount = float(ex.amount_to_precision(sym, new_amount + step))
+        notional = new_amount * sig.entry
+        frac = min(stop_frac, tight, risk_usd / notional if notional else 0.0)
+        if frac < 0.004:
+            return (f"order ${amount * sig.entry:.2f} is below the exchange minimum ${min_cost:g}; at {lev}x "
+                    f"the ${notional:.2f} minimum would need a {frac * 100:.2f}% stop to keep the "
+                    f"${risk_usd:.2f} risk, too tight to survive normal moves")
+        if notional > self.risk.max_notional_per_trade * (1 + 1e-9):
+            return f"minimum order ${notional:.2f} is above max_notional_per_trade"
+        if notional / lev > free * 0.95:
+            return f"${notional / lev:.2f} margin for {lev}x is more than the ${free:.2f} free"
+        sgn = 1 if sig.direction == "long" else -1
+        stop = float(ex.price_to_precision(sym, sig.entry * (1 - sgn * frac)))
+        log.info("small trade %s: $%.2f at %dx, stop %.2f%% (risk $%.2f)", sym, notional, lev, frac * 100, risk_usd)
+        return _with_stop(sig, stop), new_amount, lev
+
+    def _stop_inside_liquidation(self, sig, sym, rec):
+        """After the fill, read the real liquidation price and pull the stop
+        in front of it if the coin's maintenance margin put it closer."""
+        try:
+            liq = next((float(p.get("liquidationPrice") or 0) for p in self.exchange.fetch_positions([sym])
+                        if abs(float(p.get("contracts") or 0))), 0.0)
+        except Exception as exc:
+            log.warning("could not read liquidation price for %s: %s", sym, exc)
+            liq = 0.0
+        if liq:
+            sgn = 1 if sig.direction == "long" else -1
+            safe = liq * (1 + sgn * self.LIQ_BUFFER)
+            if (sig.stop - safe) * sgn < 0:              # stop sits beyond the safe line
+                sig = _with_stop(sig, float(self.exchange.price_to_precision(sym, safe)))
+        rec.stop = sig.stop
+        rec.reason += f", small trade: stop {abs(sig.entry - sig.stop) / sig.entry * 100:.2f}% away"
+        return sig
 
     def _place_futures_exits(self, sym: str, entry_side: str, amount: float, stop: float, target: float) -> bool:
         """Reduce-only stop-loss and take-profit, triggered on the mark price.

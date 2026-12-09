@@ -1640,6 +1640,29 @@ def test_safety():
             fl.book_path.write_text(json.dumps(book))
             ev = fl.manage_exits({"ETH/USDT": 1850.0})
             check("futures time limit closes what is left", ev and "time limit" in ev[0]["event"] and fx.pos == 0.0)
+            # small trades: under the $5 minimum -> the minimum at 20x, stop tightened to the same dollar risk
+            tiny = {**short, "position_size_units": 0.0005}          # $1 order, $0.05 risk
+            fl.exchange = FutEx(free=4.0); fl.open_symbols = set(); fl.book_path.unlink(missing_ok=True)
+            r5 = fl.submit(SimpleNamespace(**tiny))
+            check("without small_trade_leverage an order under the minimum is refused",
+                  r5.status == "rejected" and "minimum" in r5.reason, r5.reason)
+            fl.risk.small_trade_leverage = 20
+            r6 = fl.submit(SimpleNamespace(**tiny))
+            fx = fl.exchange
+            ent = [x for x in fx.sent if not x[2]]; st = [x for x in fx.sent if "stopLossPrice" in x[2]]
+            risk6 = ent and st and ent[0][1] * abs(st[0][2]["stopLossPrice"] - 2000.0)
+            check("a small trade opens the exchange minimum at 20x", r6.status == "sent" and fx.lev == 20
+                  and ent and ent[0][1] * 2000.0 >= 5.0, f"{r6.reason} lev={fx.lev}")
+            check("its stop moves in so it still risks only the planned dollars",
+                  st and 2000.0 < st[0][2]["stopLossPrice"] < 2100.0 and risk6 <= 0.05 * 1.05, str(st))
+            fl.exchange = FutEx(free=4.0); fl.open_symbols = set(); fl.book_path.unlink(missing_ok=True)
+            fl.exchange.fetch_positions = lambda syms=None: [{"contracts": 0.0026, "side": "short", "liquidationPrice": 2015.0}]
+            r7 = fl.submit(SimpleNamespace(**tiny))
+            st7 = [x for x in fl.exchange.sent if "stopLossPrice" in x[2]]
+            check("the stop never sits past the real liquidation price",
+                  st7 and st7[0][2]["stopLossPrice"] < 2015.0, f"{r7.reason} {st7}")
+            fl.risk.small_trade_leverage = 0
+            fl.exchange = None
             fl.exchange = None
 
             lt.book_path = tmp / "kill_book.json"

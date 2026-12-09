@@ -89,6 +89,9 @@ class RiskCfg:
     risk_per_trade_pct: float = 1.0    # % of equity risked per trade
     max_open_positions: int = 5
     max_leverage: float = 3.0
+    small_trade_leverage: float = 0.0  # futures: when an order is under the exchange minimum, open the
+                                       # minimum at this leverage with the stop tightened to fit the same
+                                       # dollar risk, inside liquidation (0 = off)
     daily_loss_limit_pct: float = 5.0  # kill switch: stop trading after this drawdown
     max_notional_per_trade: float = 250.0
     profit_goal_pct: float = 20.0      # practice return to aim for; 0 turns the goal off
