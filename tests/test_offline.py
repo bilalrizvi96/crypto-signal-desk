@@ -667,6 +667,7 @@ def test_config_and_gating():
         armed_cfg = LiveCfg(enabled=True, dry_run=False)
         armed = LiveTrader(armed_cfg, cfg.risk)
         armed.log_path = Path("/tmp/csd_test_orders.jsonl")
+        armed.book_path = Path(_tempfile.mkdtemp()) / "live_positions.json"
         armed.exchange = FakeEx(free=100.0)
         check("the fake trader is armed", armed.is_armed())
         big = dict(symbol="BTC/USDT", direction="long", action="enter", mode="swing", bucket="large",
@@ -1487,6 +1488,61 @@ def test_safety():
             lt.resume()
             lt._check_slippage(SimpleNamespace(**base_sig, market={"ask": 100.0, "spread_pct": 0.02}), "buy", 100.05)
             check("a normal fill does not trip the alarm", lt.paused_reason is None)
+            # ---- the bot runs its exits on the exchange
+            class ExitEx:
+                def __init__(self, held, orders):
+                    self.held, self.orders_open, self.sent, self.cancels = held, orders, [], 0
+                def market(self, sym):
+                    return {"base": "BTC", "quote": "USDT", "limits": {"cost": {"min": 5.0}}}
+                def amount_to_precision(self, sym, a): return f"{a:.6f}"
+                def price_to_precision(self, sym, p): return f"{p:.4f}"
+                def market_id(self, sym): return "BTCUSDT"
+                def fetch_balance(self): return {"free": {"BTC": self.held, "USDT": 100.0}}
+                def fetch_open_orders(self, sym): return self.orders_open
+                def cancel_all_orders(self, sym):
+                    self.cancels += 1; self.held += sum(o["remaining"] for o in self.orders_open); self.orders_open = []
+                def create_order(self, sym, typ, side, qty, *a, **k):
+                    self.sent.append((typ, side, float(qty))); self.held -= float(qty); return {"id": "x"}
+                def privatePostOrderListOco(self, params):
+                    self.sent.append(("OCO", params)); self.orders_open = [{"side": "sell", "remaining": float(params["quantity"])}]
+                    self.held -= float(params["quantity"])
+            lt.book_path = tmp / "live_positions.json"
+            lt.cfg.dry_run = False
+            pos_sig = SimpleNamespace(**base_sig, timeframes={"entry": "4h"}, max_hold_bars=30)
+            lt._track(pos_sig, 0.2, 100.0)
+            lt.exchange = ExitEx(held=0.0, orders=[{"side": "sell", "remaining": 0.2}])
+            ev = lt.manage_exits({"BTC/USDT": 104.0})
+            check("below target 1 the bot leaves the position alone", ev == [] and not lt.exchange.sent)
+            ev = lt.manage_exits({"BTC/USDT": 105.5})
+            sells = [x for x in lt.exchange.sent if x[0] == "market"]
+            oco = [x for x in lt.exchange.sent if x[0] == "OCO"]
+            check("at target 1 it sells half and re-protects the rest at entry",
+                  sells and abs(sells[0][2] - 0.1) < 1e-9 and oco and float(oco[0][1]["belowStopPrice"]) == 100.0,
+                  str(ev)[:100])
+            check("target 1 is handled once", lt.manage_exits({"BTC/USDT": 106.0}) == [])
+            book = json.loads(lt.book_path.read_text())
+            book["BTC/USDT"]["close_by"] = _time.time() - 1
+            lt.book_path.write_text(json.dumps(book))
+            ev = lt.manage_exits({"BTC/USDT": 103.0})
+            check("at the time limit it cancels and sells everything left",
+                  ev and "time limit" in ev[0]["event"] and lt.exchange.held < 1e-9 and lt.exchange.cancels >= 2,
+                  str(ev)[:100])
+            check("a finished position is forgotten", "BTC/USDT" not in json.loads(lt.book_path.read_text()))
+            lt._track(pos_sig, 0.2, 100.0)
+            lt.exchange = ExitEx(held=0.0, orders=[])
+            ev = lt.manage_exits({"BTC/USDT": 94.0})
+            check("a stop filled on the exchange just closes the record",
+                  ev and "closed on the exchange" in ev[0]["event"] and not lt.exchange.sent)
+            small = SimpleNamespace(**{**base_sig, "position_size_units": 0.08}, timeframes={"entry": "4h"}, max_hold_bars=30)
+            lt._track(small, 0.08, 100.0)
+            lt.exchange = ExitEx(held=0.0, orders=[{"side": "sell", "remaining": 0.08}])
+            lt.manage_exits({"BTC/USDT": 105.5})
+            check("when half is under the $5 minimum it only moves the stop to entry",
+                  not [x for x in lt.exchange.sent if x[0] == "market"]
+                  and [x for x in lt.exchange.sent if x[0] == "OCO"])
+            lt.exchange = None
+            lt.cfg.dry_run = True
+
             lt.open_symbols = {"BTC/USDT"}
             lt.sync_positions = lambda: None
             acts = lt.flatten()

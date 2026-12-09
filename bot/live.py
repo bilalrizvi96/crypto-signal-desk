@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import threading
+import time
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,6 +55,7 @@ class LiveTrader:
         self.risk = risk
         self._lock = threading.RLock()
         self.log_path: Path = STATE_DIR / "orders.jsonl"
+        self.book_path: Path = STATE_DIR / "live_positions.json"   # what the bot opened, for its exits
         self.exchange = None
         self.open_symbols: set[str] = set()
         self.blocked_reason: str | None = None
@@ -233,6 +235,7 @@ class LiveTrader:
             )
             self._record(rec)
             self._check_slippage(sig, side, rec.price)
+            self._track(sig, amount, rec.price)
             log.warning("LIVE ORDER SENT: %s %.8g %s id=%s",
                         side, amount, sig.symbol, order.get("id"))
             self._attach_exits(sig, amount, side)
@@ -348,9 +351,13 @@ class LiveTrader:
             log.error("COULD NOT PLACE STOP for %s (balance check failed: %s) — manage this manually",
                       sym, exc)
             return
-        stop = float(ex.price_to_precision(sym, sig.stop))
-        stop_limit = float(ex.price_to_precision(sym, sig.stop * (1 - self.STOP_LIMIT_SLACK)))
-        target = float(ex.price_to_precision(sym, sig.targets[-1]))
+        self._place_spot_exit(sym, qty, sig.stop, sig.targets[-1])
+
+    def _place_spot_exit(self, sym: str, qty: float, stop_px: float, target_px: float) -> bool:
+        ex = self.exchange
+        stop = float(ex.price_to_precision(sym, stop_px))
+        stop_limit = float(ex.price_to_precision(sym, stop_px * (1 - self.STOP_LIMIT_SLACK)))
+        target = float(ex.price_to_precision(sym, target_px))
         try:
             ex.privatePostOrderListOco({
                 "symbol": ex.market_id(sym), "side": "SELL",
@@ -360,7 +367,7 @@ class LiveTrader:
                 "belowPrice": ex.price_to_precision(sym, stop_limit), "belowTimeInForce": "GTC",
             })
             log.info("OCO placed for %s: stop %.6g / target %.6g on %.8g", sym, stop, target, qty)
-            return
+            return True
         except Exception as exc:
             log.warning("OCO refused for %s (%s); placing a stop-loss only", sym, exc)
         try:
@@ -368,8 +375,131 @@ class LiveTrader:
                             {"stopPrice": stop, "timeInForce": "GTC"})
             log.info("stop-loss placed for %s @ %.6g (no take-profit — exit at target by hand)",
                      sym, stop)
+            return True
         except Exception as exc:
             log.error("COULD NOT PLACE STOP for %s (%s) — manage this manually", sym, exc)
+            return False
+
+    # ------------------------------------------------------------ exits
+    def _load_book(self) -> dict:
+        try:
+            return json.loads(self.book_path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _save_book(self, book: dict):
+        tmp = self.book_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(book, indent=2))
+        tmp.replace(self.book_path)
+
+    def _track(self, sig, amount: float, fill: float):
+        """Remember a filled entry so manage_exits can run its plan: half at
+        target 1 with the stop moved to entry, the rest at target 2, and a
+        time limit, the same exits the practice account and backtests use."""
+        from .data import tf_seconds
+        tf = (getattr(sig, "timeframes", None) or {}).get("entry", "4h")
+        with self._lock:
+            book = self._load_book()
+            book[sig.symbol] = {
+                "mode": sig.mode, "direction": sig.direction, "entry": fill or sig.entry,
+                "stop": sig.stop, "targets": list(sig.targets), "amount": amount,
+                "opened_at": time.time(),
+                "close_by": time.time() + int(getattr(sig, "max_hold_bars", 30) or 30) * tf_seconds(tf),
+                "tp1_done": False,
+            }
+            self._save_book(book)
+
+    def manage_exits(self, prices: dict[str, float]) -> list[dict]:
+        """Run every scan. Spot only (the venue holds the stop/target OCO)."""
+        if not self.exchange or self.cfg.market_type in ("swap", "future"):
+            return []
+        events = []
+        with self._lock:
+            book = self._load_book()
+        if not book:
+            return []
+        ex = self.exchange
+        try:
+            free_all = ex.fetch_balance().get("free") or {}
+        except Exception as exc:
+            log.warning("exit check skipped, balance unavailable: %s", exc)
+            return []
+        changed = False
+        for sym, pos in list(book.items()):
+            base = sym.split("/")[0]
+            held = float(free_all.get(base) or 0.0)
+            try:
+                open_orders = ex.fetch_open_orders(sym)
+            except Exception as exc:
+                log.warning("exit check for %s skipped: %s", sym, exc)
+                continue
+            locked = sum(float(o.get("remaining") or o.get("amount") or 0) for o in open_orders
+                         if o.get("side") == "sell")
+            # stop or target filled on the exchange: nothing left to manage
+            if held + locked < 0.2 * pos["amount"]:
+                events.append({"symbol": sym, "event": "closed on the exchange (stop or target filled)"})
+                book.pop(sym); changed = True
+                continue
+            px = prices.get(sym)
+            if time.time() >= pos["close_by"]:
+                events.append(self._exit_all(sym, "time limit reached"))
+                book.pop(sym); changed = True
+                continue
+            if px and not pos["tp1_done"] and px >= pos["targets"][0]:
+                events.append(self._take_half(sym, pos, px))
+                pos["tp1_done"] = True; changed = True
+        if changed:
+            with self._lock:
+                self._save_book(book)
+        for e in events:
+            self._record(OrderRecord(datetime.now(timezone.utc).isoformat(), e["symbol"], "sell", 0.0, 0.0, 0.0,
+                                     book.get(e["symbol"], {}).get("mode", "-"), e.get("status", "sent"),
+                                     "exit: " + e["event"]))
+        return events
+
+    def _cancel(self, sym: str):
+        try:
+            self.exchange.cancel_all_orders(sym)
+        except Exception as exc:
+            log.warning("cancel for %s: %s", sym, exc)
+
+    def _exit_all(self, sym: str, why: str) -> dict:
+        ex = self.exchange
+        self._cancel(sym)
+        try:
+            base = ex.market(sym)["base"]
+            free = float((ex.fetch_balance().get("free") or {}).get(base) or 0.0)
+            qty = float(ex.amount_to_precision(sym, free)) if free else 0.0
+            if qty:
+                ex.create_order(sym, "market", "sell", qty)
+            log.warning("EXIT %s: %s, sold %.8g at market", sym, why, qty)
+            return {"symbol": sym, "event": f"{why}: sold {qty:g} at market"}
+        except Exception as exc:
+            log.error("EXIT FAILED for %s (%s): %s — close it by hand", sym, why, exc)
+            return {"symbol": sym, "event": f"{why}: sell failed ({str(exc)[:100]})", "status": "error"}
+
+    def _take_half(self, sym: str, pos: dict, px: float) -> dict:
+        """Target 1: sell half and protect the rest at entry. If half would be
+        under the exchange minimum, only move the stop to entry."""
+        ex = self.exchange
+        self._cancel(sym)
+        try:
+            market = ex.market(sym)
+            free = float((ex.fetch_balance().get("free") or {}).get(market["base"]) or 0.0)
+            min_cost = (market.get("limits", {}).get("cost") or {}).get("min") or 0.0
+            half = float(ex.amount_to_precision(sym, free / 2))
+            sold = 0.0
+            if half * px >= min_cost and (free - half) * px >= min_cost:
+                ex.create_order(sym, "market", "sell", half)
+                sold = half
+            rest = float(ex.amount_to_precision(sym, free - sold))
+            self._place_spot_exit(sym, rest, pos["entry"], pos["targets"][-1])
+            what = f"sold half ({sold:g})" if sold else "half would be under the exchange minimum, kept it all"
+            log.info("target 1 on %s: %s, stop moved to entry", sym, what)
+            return {"symbol": sym, "event": f"target 1 hit: {what}; stop moved to entry {pos['entry']:.6g}"}
+        except Exception as exc:
+            log.error("TARGET 1 HANDLING FAILED for %s: %s — check its stop by hand", sym, exc)
+            return {"symbol": sym, "event": f"target 1 handling failed ({str(exc)[:100]})", "status": "error"}
 
     def sync_positions(self):
         """Refresh the set of symbols we currently hold, when the venue supports it."""

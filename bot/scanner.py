@@ -299,8 +299,14 @@ class Scanner:
         paper_events = []
         if self.paper:
             paper_events = self.paper.mark_to_market(prices, bar_advanced)
+        live_exits = []
         if self.live:
             self.live.sync_positions()
+            if self.live.is_armed():
+                try:
+                    live_exits = self.live.manage_exits(prices)
+                except Exception as exc:          # never let exit handling crash a scan
+                    log.error("live exit handling failed: %s", exc)
         # success estimate after mark_to_market so trades closed this scan count
         self._attach_success(all_signals)
 
@@ -411,6 +417,7 @@ class Scanner:
                 "gate": self.live.gate_status(),
                 "recent_orders": self.live.recent_orders(),
                 "this_scan": live_records,
+                "exits": live_exits,
             } if self.live else {"gate": {"enabled": False}, "recent_orders": [], "this_scan": []},
             "errors": errors,
             "config": {
