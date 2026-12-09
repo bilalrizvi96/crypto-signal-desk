@@ -6,3 +6,5 @@ state/*.jsonl
 dashboard.html
 .DS_Store
 .env
+state/*.log
+state/*.log.1

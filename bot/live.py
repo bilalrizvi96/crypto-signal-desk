@@ -57,6 +57,8 @@ class LiveTrader:
         self.exchange = None
         self.open_symbols: set[str] = set()
         self.blocked_reason: str | None = None
+        self.paused_reason: str | None = None     # slippage alarm or kill switch; cleared by resume()
+        self.max_slippage_mult = 2.0
         self._init_exchange()
 
     # ------------------------------------------------------------- unlocks
@@ -73,6 +75,7 @@ class LiveTrader:
             "exchange": self.cfg.exchange,
             "armed": self.is_armed(),
             "blocked_reason": self.blocked_reason,
+            "paused_reason": self.paused_reason,
         }
 
     def is_armed(self) -> bool:
@@ -152,6 +155,15 @@ class LiveTrader:
 
         if halted:
             return reject("risk kill-switch active")
+        if self.paused_reason:
+            return reject(f"exchange orders paused: {self.paused_reason}")
+        market_check = getattr(sig, "market", None) or {}
+        if market_check and not market_check.get("pass", True):
+            return reject(f"market check failed: {market_check.get('reason')}")
+        if market_check and not market_check.get("verified", True):
+            return reject("could not cross-check "
+                          + ", ".join(market_check.get("unverified") or ["the market"])
+                          + " — real orders wait until every check can be answered")
         if sig.action != "enter":
             return reject(f"signal action is '{sig.action}', not 'enter'")
         if sig.mode not in self.cfg.modes:
@@ -220,6 +232,7 @@ class LiveTrader:
                 targets=list(sig.targets),
             )
             self._record(rec)
+            self._check_slippage(sig, side, rec.price)
             log.warning("LIVE ORDER SENT: %s %.8g %s id=%s",
                         side, amount, sig.symbol, order.get("id"))
             self._attach_exits(sig, amount, side)
@@ -227,6 +240,68 @@ class LiveTrader:
         except Exception as exc:
             log.error("live order failed for %s: %s", sig.symbol, exc)
             return reject(f"exchange error: {exc}")
+
+    SLIPPAGE_FLOOR_PCT = 0.15   # never alarm on less than this: the reference price can be a minute old
+
+    def _check_slippage(self, sig, side: str, fill: float):
+        """A fill much worse than expected means the book is thinner than it
+        looked or the price feed is off: stop sending orders until the owner
+        looks (resume() from the dashboard)."""
+        from .paper import SLIPPAGE_PCT
+        ref = (getattr(sig, "market", None) or {}).get("ask" if side == "buy" else "bid") or sig.entry
+        if not ref or not fill:
+            return None
+        adverse = (fill - ref) / ref * 100.0 * (1 if side == "buy" else -1)
+        spread = (getattr(sig, "market", None) or {}).get("spread_pct") or 0.0
+        limit = max((SLIPPAGE_PCT + spread / 2) * self.max_slippage_mult, self.SLIPPAGE_FLOOR_PCT)
+        if adverse > limit:
+            self.paused_reason = (f"{sig.symbol} filled {adverse:.2f}% worse than expected "
+                                  f"(limit {limit:.2f}%) — check the market, then resume")
+            log.error(self.paused_reason)
+        return adverse
+
+    def resume(self):
+        self.paused_reason = None
+
+    def flatten(self) -> list[dict]:
+        """Kill switch: cancel the bot's open orders and sell (or close) what
+        it holds, at market. Simulated unless armed."""
+        actions = []
+        self.paused_reason = "stopped by the owner (kill switch)"
+        self.sync_positions()
+        with self._lock:
+            symbols = sorted(self.open_symbols)
+        for sym in symbols:
+            if not self.is_armed():
+                actions.append({"symbol": sym, "status": "simulated", "action": "cancel orders and sell"})
+                continue
+            ex = self.exchange
+            try:
+                ex.cancel_all_orders(sym)
+            except Exception as exc:
+                actions.append({"symbol": sym, "status": "error", "action": "cancel orders", "error": str(exc)[:160]})
+            try:
+                if self.cfg.market_type in ("swap", "future"):
+                    for p in ex.fetch_positions([sym]):
+                        qty = abs(float(p.get("contracts") or 0))
+                        if qty:
+                            side = "sell" if p.get("side") == "long" else "buy"
+                            ex.create_order(sym, "market", side, qty, None, {"reduceOnly": True})
+                else:
+                    base = ex.market(sym)["base"]
+                    free = float((ex.fetch_balance().get("free") or {}).get(base) or 0.0)
+                    qty = float(ex.amount_to_precision(sym, free)) if free else 0.0
+                    if qty:
+                        ex.create_order(sym, "market", "sell", qty)
+                actions.append({"symbol": sym, "status": "sent", "action": "closed at market"})
+            except Exception as exc:
+                actions.append({"symbol": sym, "status": "error", "action": "close", "error": str(exc)[:160]})
+                log.error("KILL SWITCH could not close %s: %s — close it by hand", sym, exc)
+        for a in actions:
+            self._record(OrderRecord(datetime.now(timezone.utc).isoformat(), a["symbol"], "sell", 0.0, 0.0,
+                                     0.0, "-", "sent" if a["status"] == "sent" else a["status"],
+                                     "kill switch: " + a["action"] + (f" ({a['error']})" if a.get("error") else "")))
+        return actions
 
     def _attach_exits(self, sig, amount: float, entry_side: str):
         """Best-effort protective stop + take-profit. Support varies by venue,

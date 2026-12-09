@@ -51,6 +51,14 @@ class ModeCfg:
     # confirm/bias frames only read the trend, so they can make do with less
     # history than the entry frame — 52 weekly bars is a year, 210 is four
     min_htf_bars: int = 210
+    # entry checklist (strategy.entry_checklist); each rule kept only where the
+    # walk-forward backtest showed it helps this mode (docs/validation.md)
+    require_htf_trend: bool = False    # the bias timeframe must lean the same way
+    require_not_against_htf: bool = False   # …or at least not lean against it
+    require_ema200: bool = False       # longs above the 200 EMA, shorts below
+    rsi_rule: str = ""                 # "momentum": long RSI>=50 / short <=50; "zone": long 40-70 / short 30-60
+    require_volume: bool = False       # entry bar volume at least 70% of its 20-bar average
+    observation: bool = False          # failed validation: signals to watch, never exchange orders
 
 
 @dataclass
@@ -84,6 +92,9 @@ class RiskCfg:
     max_notional_per_trade: float = 250.0
     profit_goal_pct: float = 20.0      # practice return to aim for; 0 turns the goal off
     lock_at_goal: bool = True          # at the goal: bank open practice trades, open no new ones
+    loss_streak: int = 3               # this many losing trades in a row…
+    loss_streak_pause_hours: float = 2.0   # …pauses new entries for this long
+    kelly_cap: bool = True             # never risk more than half-Kelly from the coin's own history
 
 
 @dataclass
@@ -141,6 +152,25 @@ class HistoryCfg:
 
 
 @dataclass
+class ChecksCfg:
+    """Market checks just before a trade opens (see checklist.py)."""
+    enabled: bool = True
+    max_spread_pct: float = 0.20
+    min_volume_usd: float = 50_000_000.0
+    depth_bps: float = 10.0            # swing / long-term: depth within 10 bps of the best price
+    depth_bps_scalp: float = 5.0       # scalp: within 5 bps
+    depth_multiple: float = 3.0        # that depth must hold 3x the order
+    max_source_gap_pct: float = 0.5    # the backup exchange's price must agree this closely
+    funding_exchange: str = "okx"      # perpetual funding read from here ("" = off)
+    crowded_funding_pct: float = 0.05  # funding per 8h at/above which a side counts as crowded
+    fng_modes: list[str] = field(default_factory=lambda: ["position"])
+    fng_extreme_greed: int = 80
+    fng_extreme_fear: int = 20
+    cache_seconds: int = 60
+    max_slippage_mult: float = 2.0     # live fill worse than 2x the expected slippage pauses exchange orders
+
+
+@dataclass
 class ServerCfg:
     host: str = "127.0.0.1"
     port: int = 8787
@@ -156,24 +186,28 @@ class Config:
         atr_stop_mult=1.2, targets_r=[1.0, 2.0], min_score=55.0,
         watch_score=40.0, min_adx=18.0, max_hold_bars=24,
         min_atr_pct=0.10, max_atr_pct=8.0,
+        require_not_against_htf=True, require_ema200=True, rsi_rule="zone", observation=True,
     ))
     swing: ModeCfg = field(default_factory=lambda: ModeCfg(
         entry_tf="4h", confirm_tf="1d", bias_tf="1d", limit=400,
         atr_stop_mult=1.6, targets_r=[1.5, 3.0], min_score=50.0,
         watch_score=35.0, min_adx=20.0, max_hold_bars=30,
         min_atr_pct=0.5, max_atr_pct=25.0,
+        require_htf_trend=True, rsi_rule="momentum",
     ))
     position: ModeCfg = field(default_factory=lambda: ModeCfg(
         entry_tf="1d", confirm_tf="1w", bias_tf="1w", limit=400,
         atr_stop_mult=2.0, targets_r=[2.0, 4.0], min_score=50.0,
         watch_score=35.0, min_adx=18.0, max_hold_bars=60,
         min_atr_pct=1.0, max_atr_pct=10.0, min_htf_bars=52,
+        require_not_against_htf=True, require_ema200=True, rsi_rule="zone",
     ))
     news: NewsCfg = field(default_factory=NewsCfg)
     risk: RiskCfg = field(default_factory=RiskCfg)
     live: LiveCfg = field(default_factory=LiveCfg)
     ai: AICfg = field(default_factory=AICfg)
     history: HistoryCfg = field(default_factory=HistoryCfg)
+    checks: ChecksCfg = field(default_factory=ChecksCfg)
     server: ServerCfg = field(default_factory=ServerCfg)
     paper_enabled: bool = True
 

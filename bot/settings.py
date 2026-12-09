@@ -20,7 +20,7 @@ MODES = ("scalp", "swing", "position")
 
 # name -> (section, type, min, max)
 NUMBERS = {
-    "risk_per_trade_pct": ("risk", float, 0.1, 5.0),
+    "risk_per_trade_pct": ("risk", float, 0.1, 2.0),    # the checklist's ceiling: 1–2% a trade
     "max_notional_per_trade": ("risk", float, 5.0, 1_000_000.0),
     "max_open_positions": ("risk", int, 1, 20),
     "profit_goal_pct": ("risk", float, 0.0, 1000.0),
@@ -33,9 +33,10 @@ class DeskSettings:
         self.cfg = cfg
         self.path = path or (STATE_DIR / "desk_settings.json")
         self._lock = threading.Lock()
+        self.stopped = False          # kill switch: no new desk or exchange trades until resumed
         if self.path.exists():
             try:
-                self._apply(json.loads(self.path.read_text()))
+                self._apply(json.loads(self.path.read_text()), clamp=True)
             except (ValueError, OSError) as exc:
                 log.warning("ignoring saved settings: %s", exc)
 
@@ -49,6 +50,7 @@ class DeskSettings:
             "lock_at_goal": risk.lock_at_goal,
             "live_modes": [m for m in MODES if m in self.cfg.live.modes],
             "account_equity": risk.account_equity,
+            "trading_stopped": self.stopped,
         }
 
     def update(self, data: dict) -> dict:
@@ -61,12 +63,16 @@ class DeskSettings:
         log.info("settings changed: %s", self.view())
         return self.view()
 
-    def _apply(self, data: dict):
-        for target, name, value in parse_changes(data, self.cfg.risk, self.cfg.live):
+    def _apply(self, data: dict, clamp: bool = False):
+        modes = {"scalp": self.cfg.scalp, "swing": self.cfg.swing, "position": self.cfg.position}
+        for target, name, value in parse_changes(data, self.cfg.risk, self.cfg.live, modes, clamp=clamp):
             setattr(target, name, value)
+        if "trading_stopped" in data:
+            self.stopped = bool(data["trading_stopped"])
 
 
-def parse_changes(data: dict, risk, live=None) -> list[tuple[object, str, object]]:
+def parse_changes(data: dict, risk, live=None, mode_cfgs: dict | None = None,
+                  clamp: bool = False) -> list[tuple[object, str, object]]:
     """Validate a settings update into (target, field, value) changes.
     Nothing is applied here, so a half-bad update changes nothing. live is
     None for a user's own account, which never sends exchange orders."""
@@ -80,6 +86,8 @@ def parse_changes(data: dict, risk, live=None) -> list[tuple[object, str, object
             value = kind(float(data[name]))
         except (TypeError, ValueError):
             raise ValueError(f"{name} must be a number") from None
+        if clamp:
+            value = kind(min(max(value, lo), hi))    # saved before a limit tightened: keep it, in range
         if not lo <= value <= hi:
             raise ValueError(f"{name} must be between {lo:g} and {hi:g}")
         changes.append((risk, name, value))
@@ -90,6 +98,12 @@ def parse_changes(data: dict, risk, live=None) -> list[tuple[object, str, object
         modes = data["live_modes"]
         if not isinstance(modes, list) or any(m not in MODES for m in modes):
             raise ValueError(f"live_modes must be a list drawn from {', '.join(MODES)}")
+        watch_only = [m for m in modes if mode_cfgs and getattr(mode_cfgs.get(m), "observation", False)]
+        if watch_only and clamp:
+            modes = [m for m in modes if m not in watch_only]
+        elif watch_only:
+            raise ValueError(f"{', '.join(watch_only)} lost money in backtests and is watch-only; "
+                             f"it cannot send exchange orders")
         changes.append((live, "modes", [m for m in MODES if m in modes]))
     return changes
 

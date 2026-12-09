@@ -28,6 +28,12 @@ import tempfile as _tempfile                          # noqa: E402
 
 # never read or write the real dashboard settings while testing
 settings_mod.STATE_DIR = Path(_tempfile.mkdtemp())
+import bot.scanner as _scanner_mod                    # noqa: E402
+import bot.checklist as _checklist_mod                # noqa: E402
+_scanner_mod.STATE_DIR = settings_mod.STATE_DIR       # nor the real decision log
+# no network: funding and Fear & Greed answer "unknown" unless a test fakes them
+_checklist_mod.MarketChecks._funding_rate = lambda self, base: None
+_checklist_mod.MarketChecks._fear_greed = lambda self: None
 
 PASS, FAIL = [], []
 
@@ -1114,18 +1120,19 @@ def test_settings_and_goal():
         cfg = Config()
         ds = DeskSettings(cfg, path=tmp / "s.json")
         v = ds.update({"risk_per_trade_pct": 1.5, "max_open_positions": 10,
-                       "max_notional_per_trade": 120, "live_modes": ["position", "scalp"],
+                       "max_notional_per_trade": 120, "live_modes": ["position", "swing"],
                        "profit_goal_pct": 25, "lock_at_goal": False})
         check("settings change the running config",
               cfg.risk.risk_per_trade_pct == 1.5 and cfg.risk.max_open_positions == 10
-              and cfg.risk.max_notional_per_trade == 120 and cfg.live.modes == ["scalp", "position"]
+              and cfg.risk.max_notional_per_trade == 120 and cfg.live.modes == ["swing", "position"]
               and cfg.risk.profit_goal_pct == 25 and cfg.risk.lock_at_goal is False)
-        check("settings view reflects them", v["max_open_positions"] == 10 and v["live_modes"] == ["scalp", "position"])
+        check("settings view reflects them", v["max_open_positions"] == 10 and v["live_modes"] == ["swing", "position"])
         cfg2 = Config()
         DeskSettings(cfg2, path=tmp / "s.json")
         check("settings survive a restart", cfg2.risk.max_open_positions == 10
-              and cfg2.live.modes == ["scalp", "position"])
-        for bad in ({"risk_per_trade_pct": 50}, {"max_open_positions": 0},
+              and cfg2.live.modes == ["swing", "position"])
+        for bad in ({"risk_per_trade_pct": 50}, {"risk_per_trade_pct": 2.5}, {"max_open_positions": 0},
+                    {"live_modes": ["scalp"]},
                     {"live_modes": ["moon"]}, {"max_notional_per_trade": "lots"}):
             try:
                 ds.update(bad); ok = False
@@ -1223,8 +1230,12 @@ def test_user_accounts():
         pa = next(iter(a.paper.positions.values()))
         pb = b.paper.positions.get(f"{pa.symbol}|{pa.mode}")
         if pb:
-            check("sizes follow each user's own risk % (2% vs 1.5%)",
-                  abs(pb.size_units / pa.size_units - 2 / 1.5) < 1e-6,
+            like = type("S", (), {"entry": pa.entry, "stop": pa.initial_stop, "risk_cap_pct": 0.0})()
+            # each size is the user's own rule (a half-Kelly cap may only shrink it)
+            check("sizes follow each user's own risk % and cap (2% vs 1.5%)",
+                  0 < pa.size_units <= size_for(like, a.risk) + 1e-9
+                  and 0 < pb.size_units <= size_for(like, b.risk) + 1e-9
+                  and pb.size_units >= pa.size_units,
                   f"{pa.size_units:.4g} vs {pb.size_units:.4g}")
         sig_like = type("S", (), {"entry": 100.0, "stop": 95.0})()
         # 1.5% of $1,000 = $15 at $5 a unit = 3 units ($300), capped at $250 = 2.5 units
@@ -1313,6 +1324,225 @@ def test_postgres():
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 7e. entry checklist, market checks, breakers, kill switch, locked levels
+# ---------------------------------------------------------------------------
+def test_safety():
+    print("\n[7e] Entry checklist, market checks and circuit breakers")
+    import shutil
+    import tempfile
+    import time as _time
+    from types import SimpleNamespace
+    from bot.checklist import MarketChecks, depth_within
+    from bot.config import ChecksCfg, LiveCfg, ModeCfg, RiskCfg
+    from bot.history import summarize
+    from bot.live import LiveTrader
+    from bot.paper import ClosedTrade
+    from bot.strategy import entry_checklist, size_signal, MAX_RISK_PCT
+
+    # ---- entry checklist rows, per mode
+    df = ta.enrich(synth(400, drift=0.002, seed=11))
+    last = df.iloc[-1]
+    bull = {"score": 60.0, "label": "bullish"}
+    bear = {"score": -60.0, "label": "bearish"}
+    swing = ModeCfg(require_htf_trend=True, rsi_rule="momentum", bias_tf="1d")
+    rows = entry_checklist("long", df, bear, swing, stop=float(last.close) * 0.95,
+                           entry=float(last.close), size_units=1.0)
+    htf = next(r for r in rows if "trend" in r["name"])
+    check("swing: a long against a bearish daily trend fails the checklist", htf["applied"] and not htf["ok"])
+    rows = entry_checklist("long", df, bull, swing, stop=float(last.close) * 0.95,
+                           entry=float(last.close), size_units=1.0)
+    check("swing: with the daily trend, the trend row passes",
+          next(r for r in rows if "trend" in r["name"])["ok"])
+    vol = next(r for r in rows if r["name"].startswith("Volume"))
+    check("volume is shown but not applied where it did not help", not vol["applied"])
+    rows = entry_checklist("long", df, bull, swing, stop=float(last.close) * 1.05,
+                           entry=float(last.close), size_units=1.0)
+    check("a stop on the wrong side refuses the order",
+          not next(r for r in rows if r["name"].startswith("Stop"))["ok"])
+    pos = ModeCfg(require_not_against_htf=True, require_ema200=True, rsi_rule="zone")
+    rows = entry_checklist("short", df, bull, pos, stop=float(last.close) * 1.05,
+                           entry=float(last.close), size_units=1.0)
+    names = {r["name"]: r for r in rows if r["applied"]}
+    check("long-term applies the 200 EMA side and the RSI zone",
+          "200 EMA side" in names and "RSI zone" in names)
+    check("long-term: a short above a rising 200 EMA fails", not names["200 EMA side"]["ok"])
+
+    # the checklist decides inside build_signal, so the history replay uses it too
+    cfg = Config()
+    frames = {"entry": ta.enrich(synth(400, drift=0.003, seed=3)),
+              "confirm": ta.enrich(synth(400, drift=-0.003, seed=4, tf_minutes=1440)),
+              "bias": ta.enrich(synth(400, drift=-0.003, seed=4, tf_minutes=1440))}
+    sig = build_signal("X/USDT", "X", "large", "swing", cfg.swing, cfg.risk, frames)
+    check("every signal carries its checklist", bool(sig.checks))
+    failed = [c for c in sig.checks if c["applied"] and not c["ok"]]
+    check("a failed checklist row never leaves a signal on 'enter'", not (failed and sig.action == "enter"))
+
+    # ---- news can't fire a trade on its own
+    flat = {"entry": ta.enrich(synth(400, drift=0.0, seed=21)),
+            "confirm": ta.enrich(synth(400, drift=0.0, seed=22, tf_minutes=1440)),
+            "bias": ta.enrich(synth(400, drift=0.0, seed=22, tf_minutes=1440))}
+    plain = build_signal("Y/USDT", "Y", "large", "swing", cfg.swing, cfg.risk, flat)
+    hyped = build_signal("Y/USDT", "Y", "large", "swing", cfg.swing, cfg.risk, flat,
+                         coin_news={"sentiment": 1.0 if plain.score >= 0 else -1.0, "item_count": 5},
+                         news_weight=0.5)
+    check("headlines alone never turn a quiet chart into an entry",
+          plain.action == "enter" or hyped.action != "enter", f"{plain.score} -> {hyped.score}")
+
+    # ---- sizing ceilings
+    risk = RiskCfg(account_equity=1000, risk_per_trade_pct=5.0, max_notional_per_trade=1e9)
+    s = SimpleNamespace(entry=100.0, stop=90.0, targets=[110, 120], risk_cap_pct=0.0)
+    size_signal(s, risk)
+    check(f"risk per trade never exceeds {MAX_RISK_PCT:g}%", abs(s.position_size_units - 2.0) < 1e-9,
+          f"{s.position_size_units}")
+    s.risk_cap_pct = 0.5
+    size_signal(s, risk)
+    check("a half-Kelly cap shrinks the size", abs(s.position_size_units - 0.5) < 1e-9)
+    h = summarize([1.0, -1.0, 2.0, -1.0, 1.5, -1.0])
+    check("half-Kelly is read from the coin's record", h["half_kelly_pct"] and 0 < h["half_kelly_pct"] < 50,
+          str(h["half_kelly_pct"]))
+    check("the record splits into early and late (walk-forward)",
+          h["early"]["trades"] == 4 and h["late"]["trades"] == 2)
+
+    # ---- market checks on a fake exchange
+    class Book:
+        def __init__(self, bid=100.0, ask=100.02, size=50.0, other=100.0, listed=True):
+            self.bid, self.ask, self.size, self.other_px, self.listed = bid, ask, size, other, listed
+            self.banned_until = 0.0
+            outer = self
+            class Ex:
+                markets = {"A/USDT": {}} if listed else {"B/USDT": {}}
+                def load_markets(self): return self.markets
+                def fetch_ticker(self, sym): return {"last": outer.other_px}
+            self.primary, self.backup = object(), Ex()
+            self.exchange = self.primary
+        def fetch_order_book(self, sym, limit=50):
+            return {"bids": [[self.bid, self.size], [self.bid * 0.99, 1000]],
+                    "asks": [[self.ask, self.size], [self.ask * 1.01, 1000]]}
+        def fetch_ticker(self, sym): return {"last": 100.0}
+    mk = lambda **kw: SimpleNamespace(symbol="A/USDT", base="A", mode="swing", direction="long",
+                                      position_notional=100.0, quote_volume=2e8, **kw)
+    good = MarketChecks(ChecksCfg(), Book()).check(mk())
+    check("a tight, deep, liquid, agreeing market passes", good["pass"] and good["verified"], good["reason"])
+    wide = MarketChecks(ChecksCfg(), Book(ask=100.5)).check(mk())
+    check("a spread over 0.2% blocks the trade", not wide["pass"] and "Spread" in wide["reason"])
+    thin = MarketChecks(ChecksCfg(), Book(size=1.0)).check(mk())
+    check("a book too thin for 3× the order blocks it", not thin["pass"] and "depth" in thin["reason"])
+    check("depth counts only levels inside the band",
+          abs(depth_within([[100, 1], [100.05, 1], [101, 5]], 100, 10) - 200.05) < 1e-6)
+    small = MarketChecks(ChecksCfg(), Book()).check(SimpleNamespace(
+        symbol="A/USDT", base="A", mode="swing", direction="long", position_notional=10.0, quote_volume=2e7))
+    check("under $50M of daily volume blocks it", not small["pass"] and "volume" in small["reason"])
+    gap = MarketChecks(ChecksCfg(), Book(other=101.0)).check(mk())
+    check("two exchanges more than 0.5% apart block it", not gap["pass"] and "source" in gap["reason"])
+    lone = MarketChecks(ChecksCfg(), Book(listed=False)).check(mk())
+    check("no second source: allowed for practice but marked unverified", lone["pass"] and not lone["verified"])
+    crowd = MarketChecks(ChecksCfg(), Book())
+    crowd._funding_rate = lambda base: 0.0008          # 0.08% per 8h: longs crowded
+    check("crowded longs (high funding) block a long", not crowd.check(mk())["pass"])
+    check("…but not a short", crowd.check(SimpleNamespace(
+        symbol="A/USDT", base="A", mode="swing", direction="short", position_notional=100.0,
+        quote_volume=2e8))["pass"])
+    greedy = MarketChecks(ChecksCfg(), Book())
+    greedy._fear_greed = lambda: {"value": 90, "label": "Extreme Greed"}
+    check("extreme greed pauses long-term longs", not greedy.check(SimpleNamespace(
+        symbol="A/USDT", base="A", mode="position", direction="long", position_notional=100.0,
+        quote_volume=2e8))["pass"])
+    check("…and is only shown for swing", greedy.check(mk())["pass"])
+
+    # ---- losing streak cool-off
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        pb = PaperBroker(RiskCfg(account_equity=100), path=tmp / "p.json")
+        for i in range(3):
+            t = ClosedTrade(id=str(i), symbol="A/USDT", base="A", mode="swing", direction="long", entry=1, exit=0.9,
+                            size_units=1, pnl=-1.0, pnl_pct=-1, r_multiple=-1, fees=0, opened_at="", closed_at="",
+                            bars_held=1, reason="stopped out", score=60)
+            pb.closed.append(t)
+            pb._after_close(t)
+        check("three losses in a row pause new entries", pb.paused() and "3 losing" in (pb.pause_reason or ""))
+        probe = SimpleNamespace(symbol="Z/USDT", action="enter", direction="long", position_size_units=1)
+        check("a paused account opens nothing", not pb.can_open(probe))
+        pb.paused_until = _time.time() - 1
+        check("after the cool-off it trades again", pb.can_open(probe))
+
+        # ---- live: verification, slippage alarm, kill switch
+        real_init = LiveTrader._init_exchange
+        LiveTrader._init_exchange = lambda self: None
+        try:
+            lt = LiveTrader(LiveCfg(enabled=True, dry_run=True), RiskCfg(account_equity=100, max_notional_per_trade=50))
+            lt.log_path = tmp / "orders.jsonl"
+            base_sig = dict(symbol="BTC/USDT", direction="long", action="enter", mode="swing", bucket="large",
+                            entry=100.0, stop=95.0, targets=[105.0, 110.0], position_size_units=0.1)
+            r = lt.submit(SimpleNamespace(**base_sig, market={"pass": True, "verified": False,
+                                                               "unverified": ["second price source"]}))
+            check("real orders wait until every market check could be answered",
+                  r.status == "rejected" and "cross-check" in r.reason, r.reason)
+            r = lt.submit(SimpleNamespace(**base_sig, market={"pass": False, "reason": "Spread: wide"}))
+            check("a failed market check never reaches the exchange", r.status == "rejected" and "market" in r.reason)
+            lt._check_slippage(SimpleNamespace(**base_sig, market={"ask": 100.0, "spread_pct": 0.02}), "buy", 100.5)
+            check("a fill 0.5% worse than expected pauses exchange orders", bool(lt.paused_reason))
+            r = lt.submit(SimpleNamespace(**base_sig, market={"pass": True, "verified": True}))
+            check("while paused, orders are refused", r.status == "rejected" and "paused" in r.reason)
+            lt.resume()
+            lt._check_slippage(SimpleNamespace(**base_sig, market={"ask": 100.0, "spread_pct": 0.02}), "buy", 100.05)
+            check("a normal fill does not trip the alarm", lt.paused_reason is None)
+            lt.open_symbols = {"BTC/USDT"}
+            lt.sync_positions = lambda: None
+            acts = lt.flatten()
+            check("the kill switch lists what it would close (simulated when not armed)",
+                  acts and acts[0]["status"] == "simulated" and lt.paused_reason)
+        finally:
+            LiveTrader._init_exchange = real_init
+
+        # ---- scanner: kill switch, locked levels, decision log, endpoints
+        from bot.accounts import Accounts
+        from bot.server import create_app
+        from bot.settings import DeskSettings
+        sc = _ai_scanner(None, tmp)
+        sc.ai = None
+        sc.settings = DeskSettings(sc.cfg, path=tmp / "s.json")
+        sc.decision_log = tmp / "decisions.log"
+        r1 = sc.scan()
+        fired = [s for m in r1["signals"].values() for s in m if s["action"] == "enter"]
+        check("fired setups carry a locked plan with its timeframe",
+              fired and all(s["plan"].get("valid_until") and s["plan"].get("timeframe") for s in fired))
+        r2 = sc.scan()
+        again = {(s["symbol"], s["mode"]): s for m in r2["signals"].values() for s in m if s["action"] == "enter"}
+        same = [s for s in fired if (s["symbol"], s["mode"]) in again]
+        check("a refresh keeps the same entry, stop and targets",
+              same and all(again[(s["symbol"], s["mode"])]["stop"] == s["stop"]
+                           and again[(s["symbol"], s["mode"])]["targets"] == s["targets"] for s in same))
+        check("fired setups were checked against the market before opening",
+              any((s.get("market") or {}).get("items") for s in fired))
+        check("every decision is written to the log", sc.decision_log.exists()
+              and "->" in sc.decision_log.read_text())
+        app = create_app(sc.cfg, sc, Accounts(tmp))
+        c = app.test_client()
+        c.post("/api/signup", json={"email": "owner@example.com"})
+        opened = r2["paper"]["open_positions"]
+        k = c.post("/api/kill").get_json()
+        check("the kill switch closes the desk's practice trades",
+              k["ok"] and k["practice_closed"] == opened and not sc.paper.positions, str(k)[:80])
+        r3 = sc.scan()
+        check("after the kill switch nothing new opens", r3["paper"]["open_positions"] == 0
+              and r3["trading_stopped"])
+        check("the stop survives a restart", DeskSettings(Config(), path=tmp / "s.json").stopped)
+        c.post("/api/resume")
+        check("resume lets trading start again", not sc.settings.stopped)
+        check("the decision log is readable by the owner", c.get("/api/decisions").get_json()["ok"])
+        import os as _os
+        _os.environ["ADMIN_TOKEN"] = "owner-secret"
+        try:
+            other = create_app(sc.cfg, sc, Accounts(tmp)).test_client()
+            other.post("/api/signup", json={"email": "someone@example.com"})
+            check("other users cannot use the kill switch", other.post("/api/kill").status_code == 403)
+        finally:
+            _os.environ.pop("ADMIN_TOKEN", None)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     print("═" * 74)
     print("  Crypto Signal Desk — offline test suite")
@@ -1330,6 +1560,7 @@ def main():
     test_rate_limit()
     test_settings_and_goal()
     test_user_accounts()
+    test_safety()
     test_postgres()
 
     print("\n" + "═" * 74)

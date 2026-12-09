@@ -23,6 +23,8 @@ from .config import ModeCfg, RiskCfg
 
 log = logging.getLogger("bot.strategy")
 
+MAX_RISK_PCT = 2.0   # never risk more than 2% of the account on one trade, whatever the settings say
+
 
 # --------------------------------------------------------------------------
 @dataclass
@@ -84,6 +86,10 @@ class Signal:
     scalp_fit: dict = field(default_factory=dict)  # scalp mode only, see scalp_fit()
     ai: dict = field(default_factory=dict)         # AI review state/verdict, see ai_review.py
     history: dict = field(default_factory=dict)    # the coin's own past for this setup, see history.py
+    market: dict = field(default_factory=dict)     # spread/depth/feeds/crowding just before entry, see checklist.py
+    plan: dict = field(default_factory=dict)       # locked levels: when they were set and until when
+    checks: list = field(default_factory=list)     # the entry checklist, one row per rule
+    risk_cap_pct: float = 0.0                      # half-Kelly ceiling on risk per trade (0 = none)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -420,6 +426,79 @@ def timeframe_read(df: pd.DataFrame, label: str) -> dict:
 
 
 # --------------------------------------------------------------------------
+# entry checklist
+# --------------------------------------------------------------------------
+HTF_LEAN = 15.0     # bias-timeframe score (out of 100) that counts as leaning one way
+
+
+def entry_checklist(direction: str, entry_df: pd.DataFrame, bias: dict, mode_cfg: ModeCfg,
+                    stop: float, entry: float, size_units: float) -> list[dict]:
+    """The rules a setup must pass before it may enter, one row each:
+    {"name", "ok", "applied", "note"}. Rows with applied=False are shown but
+    do not block: the backtest found they did not help this mode."""
+    rows: list[dict] = []
+    if direction not in ("long", "short"):
+        return rows
+    long = direction == "long"
+    sign = 1.0 if long else -1.0
+    last = entry_df.iloc[-1]
+
+    def row(name, ok, applied, note):
+        rows.append({"name": name, "ok": bool(ok), "applied": bool(applied), "note": note})
+
+    # higher-timeframe trend
+    b = float(bias.get("score") or 0.0) if bias else 0.0
+    lean = b * sign
+    tf = mode_cfg.bias_tf
+    if mode_cfg.require_htf_trend:
+        row(f"{tf} trend agrees", lean >= HTF_LEAN, True,
+            f"{tf} reads {bias.get('label', '?')} ({b:+.0f}); a {direction} needs it leaning {direction}")
+    else:
+        row(f"{tf} trend not against", lean > -HTF_LEAN, mode_cfg.require_not_against_htf,
+            f"{tf} reads {bias.get('label', '?')} ({b:+.0f})")
+
+    # EMA 200
+    close, e200 = _safe(last["close"]), _safe(last["ema200"])
+    if not math.isnan(e200):
+        right_side = close > e200 if long else close < e200
+        row("200 EMA side", right_side, mode_cfg.require_ema200,
+            f"price {'above' if close > e200 else 'below'} the 200 EMA ({(close - e200) / e200 * 100:+.1f}%)")
+    e9, e21, e50 = _safe(last["ema9"]), _safe(last["ema21"]), _safe(last["ema50"])
+    if not any(math.isnan(x) for x in (e9, e21, e50)):
+        stacked = (e9 > e21 > e50) if long else (e9 < e21 < e50)
+        row("EMA 9/21/50 stack", stacked, False,
+            "lined up with the trade" if stacked else "not lined up (scored in the signal, not a hard rule)")
+
+    # RSI
+    rsi_v = _safe(last["rsi"])
+    if not math.isnan(rsi_v):
+        if mode_cfg.rsi_rule == "zone":
+            ok = (40 <= rsi_v <= 70) if long else (30 <= rsi_v <= 60)
+            row("RSI zone", ok, True, f"RSI {rsi_v:.0f}; a {direction} needs "
+                f"{'40–70' if long else '30–60'} (not chasing, not falling)")
+        else:
+            ok = rsi_v >= 50 if long else rsi_v <= 50
+            row("RSI momentum", ok, mode_cfg.rsi_rule == "momentum",
+                f"RSI {rsi_v:.0f}; a {direction} needs {'≥ 50' if long else '≤ 50'}")
+
+    # volume
+    vol = entry_df["volume"]
+    avg = float(vol.iloc[-21:-1].mean()) if len(vol) > 21 else float("nan")
+    if avg and not math.isnan(avg):
+        ratio = float(vol.iloc[-1]) / avg
+        row("Volume vs 20-bar average", ratio >= 0.7, mode_cfg.require_volume,
+            f"{ratio:.1f}× the average" + ("" if mode_cfg.require_volume else
+                                            " (shown only: it did not improve results in testing)"))
+
+    # stop and size
+    stop_ok = (stop < entry) if long else (stop > entry)
+    row("Stop set and size calculated", stop_ok and size_units > 0, True,
+        f"stop {stop:.6g}, {size_units:.6g} units" if stop_ok and size_units > 0
+        else "no valid stop or size — no order")
+    return rows
+
+
+# --------------------------------------------------------------------------
 # main entry point
 # --------------------------------------------------------------------------
 def build_signal(
@@ -494,6 +573,7 @@ def build_signal(
         warnings.append("volatility compression — breakout pending, direction unproven")
 
     # ---- news overlay ----------------------------------------------------
+    quant_score = max(-100.0, min(100.0, score))   # the chart alone, before headlines
     news_info = coin_news or {}
     sentiment = float(news_info.get("sentiment", 0.0) or 0.0)
     if sentiment:
@@ -515,8 +595,14 @@ def build_signal(
     magnitude = abs(score)
     if news_blocked:
         action = "none"
-    elif magnitude >= mode_cfg.min_score:
+    elif magnitude >= mode_cfg.min_score and abs(quant_score) >= mode_cfg.min_score \
+            and (quant_score > 0) == (score > 0):
         action = "enter"
+    elif magnitude >= mode_cfg.min_score:
+        # headlines alone must never fire a trade: the chart has to clear the bar by itself
+        action = "watch"
+        warnings.append(f"chart score {quant_score:+.0f} is below {mode_cfg.min_score:.0f} without "
+                        f"the news boost — waiting for the chart to confirm")
     elif magnitude >= mode_cfg.watch_score:
         action = "watch"
     else:
@@ -580,7 +666,7 @@ def build_signal(
         action = "watch"
         warnings.append(f"first target only {rr_first:.2f}R away — not worth the risk yet")
 
-    risk_amount = risk_cfg.account_equity * (risk_cfg.risk_per_trade_pct / 100.0)
+    risk_amount = risk_cfg.account_equity * (min(risk_cfg.risk_per_trade_pct, MAX_RISK_PCT) / 100.0)
     size_units = risk_amount / risk_per_unit if risk_per_unit else 0.0
     notional = size_units * entry_price
     if notional > risk_cfg.max_notional_per_trade:
@@ -591,6 +677,15 @@ def build_signal(
         risk_cfg.max_leverage,
         max(1.0, notional / max(risk_cfg.account_equity, 1e-9)),
     )
+
+    checks = entry_checklist(direction, entry_df, bias, mode_cfg, stop, entry_price, size_units)
+    failed = [c for c in checks if c["applied"] and not c["ok"]]
+    if action == "enter" and failed:
+        action = "watch"
+        warnings.append("checklist: " + "; ".join(f"{c['name']} — {c['note']}" for c in failed))
+    if mode_cfg.observation:
+        warnings.append(f"{mode} lost money in backtests under every rule set — watch only, "
+                        f"never real money")
 
     bars = mode_cfg.max_hold_bars
     hold = f"~{bars} × {mode_cfg.entry_tf} bars max"
@@ -644,7 +739,29 @@ def build_signal(
         generated_at=datetime.now(timezone.utc).isoformat(),
         change_24h=change_24h,
         quote_volume=quote_volume,
+        checks=checks,
     )
+
+
+def size_signal(sig: Signal, risk_cfg: RiskCfg) -> Signal:
+    """(Re)size a signal from its entry and stop: a stop-out loses the risk
+    budget, capped by the 2% ceiling, the half-Kelly cap and max notional."""
+    per_unit = abs(sig.entry - sig.stop)
+    if not per_unit or not sig.entry:
+        sig.position_size_units = sig.position_notional = 0.0
+        return sig
+    pct = min(risk_cfg.risk_per_trade_pct, MAX_RISK_PCT)
+    if sig.risk_cap_pct:
+        pct = min(pct, sig.risk_cap_pct)
+    units = risk_cfg.account_equity * pct / 100.0 / per_unit
+    units = min(units, risk_cfg.max_notional_per_trade / sig.entry)
+    sig.position_size_units = units
+    sig.position_notional = units * sig.entry
+    sig.risk_pct_move = round(per_unit / sig.entry * 100.0, 3)
+    sig.rr = round(abs(sig.targets[-1] - sig.entry) / per_unit, 2) if sig.targets else 0.0
+    sig.leverage_suggestion = round(min(risk_cfg.max_leverage,
+                                        max(1.0, sig.position_notional / max(risk_cfg.account_equity, 1e-9))), 2)
+    return sig
 
 
 # --------------------------------------------------------------------------

@@ -435,7 +435,7 @@ PAGE = r"""<!doctype html>
         <h2>Bot settings <span class="c" id="bScope">how the bot trades</span></h2>
         <div class="row2">
           <div><label for="bRisk">Risk per trade (%)</label>
-            <input id="bRisk" type="number" min="0.1" max="5" step="0.1" inputmode="decimal"></div>
+            <input id="bRisk" type="number" min="0.1" max="2" step="0.1" inputmode="decimal"></div>
           <div><label for="bOpen">Trades at once</label>
             <input id="bOpen" type="number" min="1" max="20" step="1" inputmode="numeric"></div>
         </div>
@@ -443,7 +443,7 @@ PAGE = r"""<!doctype html>
         <input id="bNotional" type="number" min="5" step="any" inputmode="decimal">
         <div id="bModesRow"><label>Send testnet orders for</label>
         <div class="modes" id="bModes">
-          <label><input type="checkbox" value="scalp"> Scalp</label>
+          <label title="Scalping lost money in every backtest, so it is watch-only"><input type="checkbox" value="scalp" data-watch-only="1"> Scalp (watch only)</label>
           <label><input type="checkbox" value="swing"> Swing</label>
           <label><input type="checkbox" value="position"> Long-term</label>
         </div></div>
@@ -454,6 +454,11 @@ PAGE = r"""<!doctype html>
         </div>
         <div class="save"><button class="primary" id="bSave">Save</button><span class="hint" id="bMsg" style="margin:0"></span></div>
         <div class="hint" id="bHint"></div>
+        <div id="killRow" style="display:none;margin-top:12px;border-top:1px solid var(--line,#2a2f3a);padding-top:10px">
+          <button id="killBtn" style="background:#7a1f1f;color:#fff;border-color:#a33">Stop all trading</button>
+          <div class="hint" id="killMsg">Closes the desk's practice trades, cancels the bot's exchange orders and
+            sells what it bought, then opens nothing new until you resume.</div>
+        </div>
       </div>
       <div class="panel" id="paperPanel"></div>
       <div class="panel" id="newsPanel"></div>
@@ -864,7 +869,9 @@ function card(s, exchange){
     </div>
 
     ${chance}
+    ${planLine(s)}
     ${histBlock(s)}
+    ${checkBlock(s)}
     ${aiBlock(s)}
 
     <table class="lv">
@@ -894,6 +901,38 @@ function card(s, exchange){
   </article>`;
 }
 
+/* ---------- locked levels and the entry checklist ---------- */
+function hhmm(iso){ try{ return new Date(iso).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}); }catch(e){ return ""; } }
+function planLine(s){
+  const watchOnly=(s.warnings||[]).some(w=>w.includes("watch only"));
+  const wo=watchOnly?`<div class="warn block" style="margin-bottom:6px"><span>⛔</span><div><strong>Watch only.</strong>
+    ${esc(modeLabel(s.mode))} lost money in backtests under every rule set tried (shorts the most).
+    Don't put real money on it, with or without leverage.</div></div>`:"";
+  const p=s.plan||{};
+  if(s.action!=="enter" || !p.valid_until) return wo;
+  return wo+`<div class="hint" style="margin:0 0 6px">🔒 <strong>${esc(p.timeframe||s.timeframes.entry)} chart</strong> ·
+    entry, stop and targets stay fixed until <strong>${hhmm(p.valid_until)}</strong>${p.carried?"":" (new plan)"}.
+    Copy them now; refreshes won't change them.</div>`;
+}
+function checkBlock(s, opts){
+  opts=opts||{};
+  const rows=(s.checks||[]), m=s.market||{};
+  if(!rows.length && !(m.items||[]).length) return "";
+  if(s.direction==="flat") return "";
+  const line=c=>`<li style="list-style:none;margin-left:-14px;${c.applied?"":"color:var(--muted)"}">${
+    !c.applied?"·":(c.ok?"✓":"✗")} <strong>${esc(c.name)}</strong> — ${esc(c.note)}${c.applied?"":" (info)"}</li>`;
+  const failed=rows.filter(c=>c.applied&&!c.ok).length + (m.items||[]).filter(c=>c.applied&&!c.ok).length;
+  const head=failed?`✗ Checklist: ${failed} rule${failed===1?"":"s"} not met`:"✓ Checklist passed";
+  return `<div class="ai-box ${failed?"rejected":"approved"}" style="margin-bottom:6px">
+    <div class="ai-h"><span>${head}</span></div>
+    <details${opts.open?" open":""}><summary>The rules before entry</summary>
+      <div class="ai-lbl">Chart</div><ul>${rows.map(line).join("")}</ul>
+      ${(m.items||[]).length?`<div class="ai-lbl">Market right now</div><ul>${m.items.map(line).join("")}</ul>
+        ${m.verified===false?`<div class="ai-s" style="color:#ffb694">Could not check: ${esc((m.unverified||[]).join(", "))}.
+          Practice may trade; real orders wait.</div>`:""}`:""}
+    </details></div>`;
+}
+
 /* ---------- AI review ---------- */
 function histBlock(s, opts){
   const h=s.history||{}; opts=opts||{};
@@ -913,6 +952,8 @@ function histBlock(s, opts){
       <div class="ai-lbl">Same setup on ${esc(s.base)}, last ${h.bars} ${tf} bars</div>
       <div class="ai-s">${H.trades?`Fired ${H.trades} time${H.trades===1?"":"s"}: ${H.wins} won, ${H.trades-H.wins} lost,
         ${r(H.avg_r)} a trade after fees (${r(H.total_r)} in all).`:"It never fired in this stretch, so there is no record yet."}</div>
+      ${H.late&&H.late.trades?`<div class="ai-s">Walk-forward: older ${H.early.trades} averaged ${r(H.early.avg_r)},
+        newest ${H.late.trades} averaged ${r(H.late.avg_r)}${H.half_kelly_pct!=null?` · half-Kelly ${H.half_kelly_pct}% risk`:""}.</div>`:""}
       <div class="ai-lbl">${(M.replays||0).toLocaleString()} simulated runs from today's entry</div>
       <div class="ai-s">Target first ${M.target_first_pct}% · stop first ${M.stop_first_pct}% ·
         stop at entry after target 1 ${M.breakeven_pct}% · ran out of time ${M.timeout_pct}%.
@@ -1290,7 +1331,7 @@ function detailView(a, close){
         ${planRows}${walletRows}</div>
     </div>
     ${s.history&&s.history.state?`<div class="d-panel" style="margin-bottom:14px"><h3>Coin history
-        <span class="c">${esc(modeLabel(s.mode))} trade</span></h3>${histBlock(s,{open:true})}</div>`:""}
+        <span class="c">${esc(modeLabel(s.mode))} trade</span></h3>${planLine(s)}${histBlock(s,{open:true})}${checkBlock(s,{open:true})}</div>`:""}
     <div class="d-panel" style="margin-bottom:14px"><h3>AI research <span class="c">${esc(modeLabel(s.mode))} trade</span></h3>
       ${s.ai&&s.ai.state&&s.ai.state!=="none"?aiBlock(s,{open:true})
         :`<div class="ai-s" style="font-size:12.5px;color:var(--ink-2);margin-bottom:8px">Ask Claude to research this ${esc(modeLabel(s.mode)).toLowerCase()} setup:
@@ -1399,7 +1440,33 @@ async function loadBot(){
     bEl("bScope").textContent=botScope==="user"?"your practice account":"how the bot trades";
     fillBot(v);
     document.querySelectorAll("#botPanel input,#bSave").forEach(x=>x.disabled=!botCanEdit);
+    document.querySelectorAll('#bModes input[data-watch-only]').forEach(x=>{ x.disabled=true; x.checked=false; });
+    bEl("killRow").style.display=(botCanEdit&&botScope==="desk")?"":"none";
+    renderKill(!!v.trading_stopped);
   }catch(e){}
+}
+function renderKill(stopped){
+  const b=bEl("killBtn"); if(!b) return;
+  b.textContent=stopped?"Resume trading":"Stop all trading";
+  b.style.background=stopped?"":"#7a1f1f"; b.style.color=stopped?"":"#fff";
+  b.dataset.stopped=stopped?"1":"";
+}
+function wireKill(){
+  const b=bEl("killBtn"); if(!b) return;
+  b.onclick=async()=>{
+    const stopped=!!b.dataset.stopped;
+    if(!stopped && !confirm("Stop all trading now? Practice trades close, the bot's exchange orders are cancelled and what it bought is sold at market.")) return;
+    b.disabled=true;
+    try{
+      const r=await fetch(stopped?"/api/resume":"/api/kill",{method:"POST"}); const d=await r.json();
+      if(!r.ok||!d.ok){ alert(d.error||"Could not reach the desk"); return; }
+      renderKill(!stopped);
+      const ex=(d.exchange||[]);
+      bEl("killMsg").textContent=stopped?"Trading resumed: new setups can open again."
+        :`Stopped. ${d.practice_closed||0} practice trade(s) closed`+(ex.length?`; exchange: ${ex.map(a=>a.symbol+" "+a.status).join(", ")}`:"")+".";
+      fetchState(false);
+    }finally{ b.disabled=false; }
+  };
 }
 function wireBot(){
   if(!LIVE){ bEl("botPanel").style.display="none"; return; }
@@ -1414,6 +1481,7 @@ function wireBot(){
       if(state&&state.settings) Object.assign(state.settings,d);
     }catch(e){ msg.innerHTML='<span style="color:#ffb694">Could not reach the desk</span>'; }
   };
+  wireKill();
   loadBot();
 }
 
@@ -1517,6 +1585,8 @@ function renderPaper(){
       it shows how the signals really perform before anyone risks savings on them.</div>`:""}
     ${state.goal&&state.goal.locked?`<div class="pp-note" style="margin-top:9px">🎯 Profit goal of +${state.goal.target_pct}% reached.
       Open trades were closed to bank it and no new ones open. Raise the goal in <strong>Bot settings</strong> to keep going.</div>`:""}
+    ${p.pause_reason?`<div class="warn block" style="margin-top:9px"><span>⏸</span><div>${esc(p.pause_reason)}.
+      A strategy that keeps losing is probably wrong about today's market.</div></div>`:""}
     ${p.halted_reason?`<div class="warn block" style="margin-top:9px"><span>⛔</span><div>Paused for today:
       losses hit the daily limit, so no new practice trades open until tomorrow.</div></div>`:""}
     <h2 style="margin-top:16px">Open trades <span class="c">${(p.positions||[]).length}</span></h2>
@@ -1584,6 +1654,12 @@ function render(){
     ? `<div class="err-box"><strong>Scan failed.</strong> ${esc(state.error)}</div>`
     : state.warning ? `<div class="err-box" style="border-color:rgba(250,178,25,.4);background:rgba(250,178,25,.08)">
         <strong>Prices paused.</strong> ${esc(state.warning)}</div>` : "";
+  if(state.trading_stopped) document.getElementById("errBox").innerHTML +=
+    `<div class="err-box"><strong>Trading stopped.</strong> The kill switch is on: no practice or exchange trade opens until the owner resumes it.</div>`;
+  const fg=state.fear_greed;
+  if(fg) document.getElementById("errBox").innerHTML +=
+    `<div class="hint" style="margin:4px 0 8px">Market mood (Fear &amp; Greed): <strong>${fg.value}</strong> · ${esc(fg.label)}${
+      fg.value>=80?" — extreme greed: long-term longs are paused":fg.value<=20?" — extreme fear: long-term shorts are paused":""}</div>`;
   dot.className="dot"+(state.error?" err":(errs.length?" stale":""));
 
   document.getElementById("subline").textContent =

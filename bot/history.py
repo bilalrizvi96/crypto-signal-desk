@@ -63,6 +63,32 @@ def play_out(bars, direction: str, entry: float, stop: float, targets: list[floa
     return banked + size * r(last), "timeout", n
 
 
+def summarize(results: list[float]) -> dict:
+    """Record of past trades in R after fees, with a walk-forward split: the
+    older two thirds against the newest third, which the rules never saw
+    differently from the rest (nothing is tuned per coin) and so shows
+    whether the edge still holds, and half-Kelly from the whole record."""
+    n = len(results)
+    wins = [r for r in results if r > 0]
+    losses = [r for r in results if r <= 0]
+    out = {"trades": n, "wins": len(wins),
+           "avg_r": round(sum(results) / n, 3) if n else 0.0,
+           "total_r": round(sum(results), 2)}
+    cut = n - n // 3
+    early, late = results[:cut], results[cut:]
+    out["early"] = {"trades": len(early), "avg_r": round(sum(early) / len(early), 3) if early else 0.0}
+    out["late"] = {"trades": len(late), "avg_r": round(sum(late) / len(late), 3) if late else 0.0}
+    if wins and losses:
+        p = len(wins) / n
+        b = (sum(wins) / len(wins)) / (abs(sum(losses) / len(losses)) or 1e-9)
+        out["half_kelly_pct"] = round(max(0.0, 0.5 * (p - (1 - p) / b)) * 100.0, 2)
+    elif wins:
+        out["half_kelly_pct"] = None          # never lost here: no ceiling to read yet
+    else:
+        out["half_kelly_pct"] = 0.0 if n else None
+    return out
+
+
 class HistoryChecker:
     def __init__(self, cfg: HistoryCfg, risk: RiskCfg, background: bool = False):
         """background=True runs checks on a worker thread, so a scan never
@@ -116,6 +142,11 @@ class HistoryChecker:
             ok = False
             reasons.append(f"the same setup lost money on {sig.base} recently "
                            f"({hist['wins']} of {hist['trades']} won, {hist['avg_r']:+.2f}R a trade)")
+        late = hist.get("late") or {}
+        if ok and late.get("trades", 0) >= self.cfg.min_samples and late.get("avg_r", 0.0) <= 0:
+            ok = False
+            reasons.append(f"it stopped working lately: the newest {late['trades']} setups on {sig.base} "
+                           f"averaged {late['avg_r']:+.2f}R")
         if mc["avg_r"] < self.cfg.min_sim_avg_r:
             ok = False
             reasons.append(f"the simulation averages {mc['avg_r']:+.2f}R after fees "
@@ -162,10 +193,7 @@ class HistoryChecker:
             fee_r = ROUND_TRIP_COST * past.entry / (abs(past.entry - past.stop) or 1e-12)
             results.append(r - fee_r)
             i += max(1, held)           # one trade at a time: carry on from where it closed
-        wins = sum(1 for r in results if r > 0)
-        return {"trades": len(results), "wins": wins,
-                "avg_r": round(sum(results) / len(results), 3) if results else 0.0,
-                "total_r": round(sum(results), 2)}
+        return summarize(results)
 
     def _simulate(self, sig, entry_df, max_hold: int, fee_r: float) -> dict:
         tail = entry_df.iloc[-(self.cfg.sim_pool_bars + 1):]

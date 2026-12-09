@@ -14,12 +14,14 @@ from . import indicators as ta
 from .config import Config
 from .data import MarketData, RateLimited, SymbolInfo, tf_seconds
 from .ai_review import AIReviewer
+from .checklist import MarketChecks
+from .config import STATE_DIR
 from .history import HistoryChecker
 from .live import LiveTrader
 from .news import NewsEngine
 from .paper import PaperBroker, prior_success
 from .settings import DeskSettings, goal_status
-from .strategy import build_signal, scalp_fit
+from .strategy import build_signal, scalp_fit, size_signal
 
 log = logging.getLogger("bot.scanner")
 
@@ -36,6 +38,16 @@ def _candles(df: pd.DataFrame, n: int = 60) -> list[list[float]]:
     tail = df.iloc[-n:]
     return [[int(ts.timestamp() * 1000), float(r.open), float(r.high), float(r.low), float(r.close)]
             for ts, r in zip(tail.index, tail.itertuples())]
+
+
+# how long a fired setup keeps the same entry, stop and targets, in entry bars:
+# a manual trader needs numbers that hold still while they type them in
+LOCK_BARS = {"scalp": 3, "swing": 1, "position": 1}
+DECISION_LOG_MAX = 2_000_000     # bytes before decisions.log rolls over
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
 
 
 def _brief(sig) -> dict:
@@ -56,6 +68,12 @@ class Scanner:
         self.history = (HistoryChecker(cfg.history, cfg.risk, background=cfg.history.background)
                         if cfg.history.enabled else None)
         self.settings = DeskSettings(cfg)
+        self.checks = MarketChecks(cfg.checks, self.data)
+        if self.live:
+            self.live.max_slippage_mult = cfg.checks.max_slippage_mult
+        self._plans: dict[tuple, dict] = {}
+        self._decided: dict[tuple, str] = {}
+        self.decision_log = STATE_DIR / "decisions.log"
         self.users = None          # UserBooks, attached by the server (it owns the storage)
         self.last_prices: dict[str, float] = {}
         self._lock = threading.RLock()
@@ -142,6 +160,7 @@ class Scanner:
                 )
                 sig.name = info.name
                 sig.asset_class = info.asset_class
+                self._lock_levels(sig)
                 if mode == "scalp":
                     sig.scalp_fit = scalp_fit(sig, info.spread_pct)
                 if self.history and sig.direction in ("long", "short") and (
@@ -161,6 +180,36 @@ class Scanner:
             "entry_frames": entry_frames,
         }
         return signals, meta
+
+    def _lock_levels(self, sig):
+        """Keep a fired setup's entry, stop and targets fixed for LOCK_BARS
+        entry bars, instead of recomputing them from the still-forming candle
+        every scan. A new plan starts when the old one expires, the direction
+        flips, or price has left the plan (past the stop or target 1, or more
+        than 0.3R away from its entry, where its entry is no longer fillable)."""
+        if sig.action != "enter" or sig.direction not in ("long", "short"):
+            return
+        key, now = (sig.symbol, sig.mode, sig.direction), time.time()
+        tf = sig.timeframes.get("entry", "1h")
+        with self._lock:
+            plan = self._plans.get(key)
+            valid = False
+            if plan and now < plan["until"]:
+                risk = abs(plan["entry"] - plan["stop"])
+                t1, px = plan["targets"][0], sig.price
+                inside = (plan["stop"] < px < t1) if sig.direction == "long" else (t1 < px < plan["stop"])
+                valid = bool(risk) and inside and abs(px - plan["entry"]) <= 0.3 * risk
+            if not valid:
+                plan = {"entry": sig.entry, "stop": sig.stop, "targets": list(sig.targets),
+                        "since": now, "until": now + LOCK_BARS.get(sig.mode, 1) * tf_seconds(tf)}
+                self._plans[key] = plan
+                if len(self._plans) > 500:
+                    self._plans = {k: v for k, v in self._plans.items() if v["until"] > now}
+        if valid:
+            sig.entry, sig.stop, sig.targets = plan["entry"], plan["stop"], list(plan["targets"])
+            size_signal(sig, self.cfg.risk)
+        sig.plan = {"timeframe": tf, "locked_at": _iso(plan["since"]), "valid_until": _iso(plan["until"]),
+                    "carried": valid}
 
     def _history_frames(self, info: SymbolInfo, mcfg, frames: dict) -> dict:
         """A longer stretch of the entry timeframe for the history replay;
@@ -261,22 +310,39 @@ class Scanner:
             goal = goal_status(self.cfg.risk, self.paper.stats(prices))
 
         # the coin's own history must not argue against the setup; then the
-        # AI review; only what passes both trades
+        # market must be able to fill it; then the AI review. Only what passes all trades.
         entries = sorted((s for s in all_signals if s.action == "enter"
                           and (s.history or {}).get("pass", True)),
                          key=lambda s: -abs(s.score))
-        approved = self._ai_gate(entries)
+        for sig in entries:
+            self._kelly_cap(sig)
+        checked = []
+        for sig in entries:
+            if not self._could_trade(sig):
+                continue
+            try:
+                sig.market = self.checks.check(sig)
+            except Exception as exc:             # never let a check crash a scan
+                log.warning("market check failed for %s: %s", sig.symbol, exc)
+                sig.market = {"pass": False, "verified": False, "items": [], "reason": f"check failed: {exc}"}
+            if sig.market.get("pass"):
+                checked.append(sig)
+        approved = self._ai_gate(checked)
+        stopped = self.settings.stopped
 
         if self.paper:
-            for sig in ([] if goal.get("locked") else approved):
+            for sig in ([] if goal.get("locked") or stopped else approved):
                 self.paper.open_from_signal(sig)
             self.paper.save()
 
         live_records = []
         if self.live:
-            halted = bool(self.paper and self.paper.halted_reason)
-            for sig in ([] if goal.get("locked") else approved):
+            halted = bool(self.paper and (self.paper.halted_reason or self.paper.paused()))
+            for sig in ([] if goal.get("locked") or stopped else approved):
+                if getattr(getattr(self.cfg, sig.mode, None), "observation", False):
+                    continue                     # watch-only modes never reach the exchange
                 live_records.append(self.live.submit(sig, halted=halted).to_dict())
+        self._log_decisions(all_signals, approved, stopped)
 
         # every signed-up user's own practice account, with their own sizing
         if self.users:
@@ -332,6 +398,8 @@ class Scanner:
             "paper": self.paper.stats(prices) if self.paper else None,
             "ai": self.ai.stats() if self.ai else {"enabled": False},
             "settings": self.settings.view(),
+            "trading_stopped": self.settings.stopped,
+            "fear_greed": self.checks.fear_greed(),
             "goal": goal,
             "paper_events": [
                 {"type": kind, "data": payload.to_dict() if hasattr(payload, "to_dict") else payload}
@@ -362,6 +430,82 @@ class Scanner:
                  result["counts"]["enter"], result["counts"]["watch"])
         return result
 
+    def _could_trade(self, sig) -> bool:
+        return bool((self.paper and self.paper.can_open(sig))
+                    or (self.live and self.live.wants(sig))
+                    or (self.users and self.users.any_can_open(sig)))
+
+    def _kelly_cap(self, sig):
+        """Risk no more than half-Kelly, read from the coin's own record for
+        this setup, once it has enough trades to mean something."""
+        if not self.cfg.risk.kelly_cap:
+            return
+        hist = (sig.history or {}).get("history") or {}
+        hk = hist.get("half_kelly_pct")
+        if hk and hist.get("trades", 0) >= self.cfg.history.min_samples:
+            sig.risk_cap_pct = float(hk)
+            size_signal(sig, self.cfg.risk)
+
+    def _log_decisions(self, signals: list, approved: list, stopped: bool):
+        """One plain-text line per fired setup whenever its outcome changes,
+        so every decision can be audited later (state/decisions.log)."""
+        ok = {id(s) for s in approved}
+        lines = []
+        for sig in signals:
+            if sig.action != "enter":
+                continue
+            hist, mkt = sig.history or {}, sig.market or {}
+            if id(sig) in ok:
+                outcome = "STOPPED (kill switch)" if stopped else "APPROVED"
+                why = f"history: {hist.get('reason', 'n/a')}; market: {mkt.get('reason', 'n/a')}"
+            elif not hist.get("pass", True):
+                outcome, why = "SKIP history", hist.get("reason", "")
+            elif mkt and not mkt.get("pass"):
+                outcome, why = "SKIP market", mkt.get("reason", "")
+            elif not mkt:
+                outcome, why = "SKIP", "no account could take it (limits, open trade on the coin, pause)"
+            else:
+                outcome, why = "SKIP ai", (sig.ai or {}).get("reason", "") or (sig.ai or {}).get("state", "")
+            key = (sig.symbol, sig.mode, sig.direction)
+            if self._decided.get(key) == outcome:
+                continue
+            self._decided[key] = outcome
+            lines.append(f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}Z {sig.symbol} {sig.mode} "
+                         f"{sig.direction} score {sig.score:+.0f} @ {sig.entry:.6g} stop {sig.stop:.6g} "
+                         f"-> {outcome}: {why}")
+        if not lines:
+            return
+        try:
+            if self.decision_log.exists() and self.decision_log.stat().st_size > DECISION_LOG_MAX:
+                self.decision_log.replace(self.decision_log.with_suffix(".log.1"))
+            with open(self.decision_log, "a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        except OSError as exc:
+            log.warning("could not write the decision log: %s", exc)
+
+    def recent_decisions(self, limit: int = 60) -> list[str]:
+        try:
+            return self.decision_log.read_text(encoding="utf-8").splitlines()[-limit:][::-1]
+        except OSError:
+            return []
+
+    def kill(self) -> dict:
+        """The kill switch: stop opening trades, close the desk's practice
+        trades, and cancel and sell the bot's exchange positions."""
+        self.settings.update({"trading_stopped": True})
+        closed = self.paper.close_all(self.last_prices, "kill switch") if self.paper else []
+        if self.paper:
+            self.paper.save()
+        live = self.live.flatten() if self.live else []
+        log.warning("KILL SWITCH: %d practice trades closed, %d exchange actions", len(closed), len(live))
+        return {"practice_closed": len(closed), "exchange": live}
+
+    def resume(self) -> dict:
+        self.settings.update({"trading_stopped": False})
+        if self.live:
+            self.live.resume()
+        return {"trading_stopped": False}
+
     def _ai_gate(self, entries: list) -> list:
         """Queue reviews for entries that could actually trade, and return the
         ones the AI has already approved. A new setup trades on a later scan,
@@ -370,9 +514,7 @@ class Scanner:
             return entries
         approved = []
         for sig in entries:
-            could_trade = ((self.paper and self.paper.can_open(sig))
-                           or (self.live and self.live.wants(sig))
-                           or (self.users and self.users.any_can_open(sig)))
+            could_trade = self._could_trade(sig)
             verdict = self.ai.verdict_for(sig)
             if verdict is None and could_trade:
                 self.ai.request(sig, self._ai_context(sig))

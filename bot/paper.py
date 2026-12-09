@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
@@ -105,6 +106,8 @@ class PaperBroker:
         self.day_start_equity = risk.account_equity
         self.day_stamp = datetime.now(timezone.utc).date().isoformat()
         self.halted_reason: str | None = None
+        self.paused_until: float = 0.0       # epoch seconds; set by a losing streak
+        self.pause_reason: str | None = None
         self._load()
 
     # ------------------------------------------------------------ storage
@@ -132,6 +135,8 @@ class PaperBroker:
             self.day_start_equity = data.get("day_start_equity", self.starting_equity)
             self.day_stamp = data.get("day_stamp", self.day_stamp)
             self.halted_reason = data.get("halted_reason")
+            self.paused_until = float(data.get("paused_until") or 0.0)
+            self.pause_reason = data.get("pause_reason")
 
     def to_state(self) -> dict:
         with self._lock:
@@ -144,6 +149,8 @@ class PaperBroker:
                 "day_start_equity": self.day_start_equity,
                 "day_stamp": self.day_stamp,
                 "halted_reason": self.halted_reason,
+                "paused_until": self.paused_until,
+                "pause_reason": self.pause_reason,
                 "saved_at": _now(),
             }
 
@@ -164,6 +171,7 @@ class PaperBroker:
             self.day_start_equity = self.risk.account_equity
             self.day_stamp = datetime.now(timezone.utc).date().isoformat()
             self.halted_reason = None
+            self.paused_until, self.pause_reason = 0.0, None
         self.save()
 
     # ------------------------------------------------------------- helpers
@@ -212,12 +220,30 @@ class PaperBroker:
         skip paying for an AI review of a trade that could not open anyway."""
         with self._lock:
             return (not self.halted_reason
+                    and not self.paused()
                     and sig.action == "enter" and sig.direction in ("long", "short")
                     # one trade per coin: a swing and a long-term trade on the
                     # same coin would double the bet on one price move
                     and not any(p.symbol == sig.symbol for p in self.positions.values())
                     and len(self.positions) < self.risk.max_open_positions
                     and sig.position_size_units > 0)
+
+    def paused(self) -> bool:
+        """A losing streak's cool-off is still running."""
+        return time.time() < self.paused_until
+
+    def _after_close(self, trade: "ClosedTrade"):
+        """After `loss_streak` losses in a row, stop opening trades for a while:
+        a strategy that keeps losing is probably wrong about today's market."""
+        n = int(getattr(self.risk, "loss_streak", 0) or 0)
+        if n <= 0 or trade.pnl >= 0 or len(self.closed) < n:
+            return
+        if all(t.pnl < 0 for t in self.closed[-n:]):
+            hours = float(getattr(self.risk, "loss_streak_pause_hours", 2.0) or 0.0)
+            self.paused_until = time.time() + hours * 3600
+            self.pause_reason = (f"{n} losing trades in a row — no new entries until "
+                                 f"{time.strftime('%H:%M UTC', time.gmtime(self.paused_until))}")
+            log.warning(self.pause_reason)
 
     def open_from_signal(self, sig, units: float | None = None) -> PaperPosition | None:
         """sig is a strategy.Signal; units overrides its size (a user's own
@@ -298,6 +324,7 @@ class PaperBroker:
         )
         self.closed.append(trade)
         self.positions.pop(key, None)
+        self._after_close(trade)
         log.info("paper close %s %s @ %.6g — %s, %.3gR",
                  pos.direction, pos.symbol, price, reason, r_mult)
         return trade
@@ -438,6 +465,7 @@ class PaperBroker:
                 "total_fees": round(sum(t.fees for t in closed), 2),
                 "max_drawdown_pct": round(max_dd, 2),
                 "halted_reason": self.halted_reason,
+                "pause_reason": self.pause_reason if self.paused() else None,
                 "positions": [self._position_view(p, prices) for p in self.positions.values()],
                 "recent_trades": [t.to_dict() for t in closed[-15:]][::-1],
                 "equity_curve_points": self.equity_curve[-180:],

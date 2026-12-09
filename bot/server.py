@@ -233,6 +233,26 @@ def create_app(cfg: Config, scanner: Scanner, accounts: Accounts | None = None) 
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, **view})
 
+    @app.post("/api/kill")
+    def api_kill():
+        """Kill switch: stop new trades, close the desk's practice trades, and
+        cancel and sell the bot's exchange positions. Owner only."""
+        if not admin_allowed():
+            return jsonify({"ok": False, "error": "only the desk owner can use the kill switch"}), 403
+        return jsonify({"ok": True, **scanner.kill()})
+
+    @app.post("/api/resume")
+    def api_resume():
+        if not admin_allowed():
+            return jsonify({"ok": False, "error": "only the desk owner can resume trading"}), 403
+        return jsonify({"ok": True, **scanner.resume()})
+
+    @app.get("/api/decisions")
+    def api_decisions():
+        if not admin_allowed():
+            return jsonify({"ok": False, "error": "owner only"}), 403
+        return jsonify({"ok": True, "lines": scanner.recent_decisions()})
+
     @app.post("/api/paper/reset")
     def api_paper_reset():
         email = own_user()

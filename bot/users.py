@@ -24,10 +24,14 @@ CURVE_POINTS = 300    # per-user equity history kept; it is saved after every sc
 def size_for(sig, risk: RiskCfg) -> float:
     """Units to buy or sell so a stop-out loses risk_per_trade_pct of the
     account, capped at max_notional_per_trade (strategy.build_signal's rule)."""
+    from .strategy import MAX_RISK_PCT
     per_unit = abs(sig.entry - sig.stop)
     if not per_unit or not sig.entry:
         return 0.0
-    units = risk.account_equity * risk.risk_per_trade_pct / 100.0 / per_unit
+    pct = min(risk.risk_per_trade_pct, MAX_RISK_PCT)
+    if getattr(sig, "risk_cap_pct", 0.0):
+        pct = min(pct, sig.risk_cap_pct)
+    units = risk.account_equity * pct / 100.0 / per_unit
     return min(units, risk.max_notional_per_trade / sig.entry)
 
 
@@ -62,7 +66,7 @@ class UserBooks:
     def _restore(self, email: str, data: dict) -> UserBook:
         risk = self._new_risk()
         try:
-            for target, name, value in parse_changes(data.get("settings") or {}, risk):
+            for target, name, value in parse_changes(data.get("settings") or {}, risk, clamp=True):
                 setattr(target, name, value)
         except ValueError as exc:
             log.warning("ignoring bad saved settings for %s: %s", email, exc)

@@ -324,6 +324,9 @@ class MarketData:
     def fetch_ticker(self, symbol: str) -> dict:
         return self._call("fetch_ticker", symbol)
 
+    def fetch_order_book(self, symbol: str, limit: int = 50) -> dict:
+        return self._call("fetch_order_book", symbol, limit)
+
     def clear_cache(self):
         with self._lock:
             self._ohlcv_cache.clear()
