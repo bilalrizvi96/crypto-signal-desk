@@ -445,7 +445,9 @@ class LiveTrader:
         self.paused_reason = "stopped by the owner (kill switch)"
         self.sync_positions()
         with self._lock:
-            symbols = sorted(self.open_symbols)
+            # only what the bot opened itself: a trade you placed by hand is yours to manage
+            mine = set(self._load_book())
+            symbols = sorted(self.open_symbols & mine) if mine else []
         for sym in symbols:
             if not self.is_armed():
                 actions.append({"symbol": sym, "status": "simulated", "action": "cancel orders and sell"})

@@ -1618,9 +1618,13 @@ def test_safety():
             check("futures time limit closes what is left", ev and "time limit" in ev[0]["event"] and fx.pos == 0.0)
             fl.exchange = None
 
-            lt.open_symbols = {"BTC/USDT"}
+            lt.book_path = tmp / "kill_book.json"
+            lt.book_path.write_text(json.dumps({"BTC/USDT": {}}))
+            lt.open_symbols = {"BTC/USDT", "SOL/USDT"}          # SOL was opened by hand
             lt.sync_positions = lambda: None
             acts = lt.flatten()
+            check("the kill switch leaves trades you placed by hand alone",
+                  [a["symbol"] for a in acts] == ["BTC/USDT"], str(acts))
             check("the kill switch lists what it would close (simulated when not armed)",
                   acts and acts[0]["status"] == "simulated" and lt.paused_reason)
         finally:
