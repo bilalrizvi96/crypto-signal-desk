@@ -78,6 +78,8 @@ class LiveTrader:
             "armed": self.is_armed(),
             "blocked_reason": self.blocked_reason,
             "paused_reason": self.paused_reason,
+            "market_type": self.cfg.market_type,
+            "max_leverage": self.risk.max_leverage,
         }
 
     def is_armed(self) -> bool:
@@ -130,6 +132,34 @@ class LiveTrader:
         with self._lock:
             with open(self.log_path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec.to_dict()) + "\n")
+
+    # ----------------------------------------------------------- futures
+    MAINT_MARGIN = 0.005      # Binance's smallest maintenance margin rate, for the liquidation sum
+
+    @property
+    def futures(self) -> bool:
+        return self.cfg.market_type in ("swap", "future")
+
+    def vsym(self, symbol: str) -> str:
+        """Scanner symbol (BTC/USDT) to the exchange's (BTC/USDT:USDT on perpetuals)."""
+        if not self.futures or ":" in symbol:
+            return symbol
+        base, quote = symbol.split("/")
+        return f"{base}/{quote}:{quote}"
+
+    def leverage_for(self, entry: float, stop: float, notional: float, free: float) -> int | None:
+        """The lowest leverage that fits the trade in the free margin, never
+        above the cap, and never so high that liquidation could come before
+        the stop: liquidation sits ~1/leverage away, the stop must be within
+        half of that. None when it can't fit safely."""
+        import math
+        stop_frac = abs(entry - stop) / entry if entry else 1.0
+        safe_max = max(1, math.floor(1.0 / (2 * stop_frac + self.MAINT_MARGIN)))
+        cap = max(1, min(int(self.risk.max_leverage), safe_max))
+        if free <= 0:
+            return None
+        need = max(1, math.ceil(notional / (free * 0.95)))
+        return need if need <= cap else None
 
     def wants(self, sig) -> bool:
         """Would submit() try to place this? Used to decide whether an AI review is worth paying for."""
@@ -203,6 +233,8 @@ class LiveTrader:
             return rec
 
         # ---- real order ---------------------------------------------------
+        if self.futures:
+            return self._submit_futures(sig, amount, side, notional, now, reject)
         try:
             market = self.exchange.market(sig.symbol)
             amount = float(self.exchange.amount_to_precision(sig.symbol, amount))
@@ -244,6 +276,146 @@ class LiveTrader:
             log.error("live order failed for %s: %s", sig.symbol, exc)
             return reject(f"exchange error: {exc}")
 
+    def _submit_futures(self, sig, amount, side, notional, now, reject) -> OrderRecord:
+        """USDT perpetual entry: isolated margin, the lowest safe leverage,
+        then the stop and target on the exchange at once. If the stop can't
+        be placed the position is closed straight away: a leveraged position
+        is never left without one."""
+        ex, sym = self.exchange, self.vsym(sig.symbol)
+        try:
+            if sym not in (ex.markets or {}):
+                return reject(f"{sym} has no USDT perpetual on {self.cfg.exchange}")
+            market = ex.market(sym)
+            amount = float(ex.amount_to_precision(sym, amount))
+            cost = amount * sig.entry
+            min_amount = (market.get("limits", {}).get("amount") or {}).get("min")
+            if min_amount and amount < min_amount:
+                return reject(f"amount {amount} below the exchange minimum {min_amount}")
+            min_cost = (market.get("limits", {}).get("cost") or {}).get("min")
+            if min_cost and cost < min_cost:
+                return reject(f"order ${cost:.2f} is below the exchange minimum ${min_cost:g} for {sym}")
+            free = float((ex.fetch_balance().get("free") or {}).get("USDT") or 0.0)
+            lev = self.leverage_for(sig.entry, sig.stop, cost, free)
+            if lev is None:
+                return reject(f"order ${cost:.2f} needs more than the safe leverage for a "
+                              f"{abs(sig.entry - sig.stop) / sig.entry * 100:.1f}% stop "
+                              f"with ${free:.2f} free in the futures wallet")
+            try:
+                ex.set_margin_mode("isolated", sym)
+            except Exception as exc:                 # "no need to change" comes back as an error
+                if "No need to change" not in str(exc) and "-4046" not in str(exc):
+                    return reject(f"could not set isolated margin: {exc}")
+            ex.set_leverage(lev, sym)
+
+            order = ex.create_order(sym, "market", side, amount)
+            with self._lock:
+                self.open_symbols.add(sig.symbol)
+            fill = float(order.get("average") or order.get("price") or sig.entry)
+            rec = OrderRecord(now, sig.symbol, side, amount, fill, cost, sig.mode, "sent",
+                              f"futures entry filled, {lev}x isolated",
+                              exchange_id=str(order.get("id")), stop=sig.stop, targets=list(sig.targets))
+            self._record(rec)
+            log.warning("LIVE FUTURES ORDER: %s %.8g %s at %dx id=%s", side, amount, sym, lev, order.get("id"))
+            if not self._place_futures_exits(sym, side, amount, sig.stop, sig.targets[-1]):
+                self._close_futures(sym, "stop could not be placed, closed for safety")
+                rec.reason += "; STOP FAILED, position closed at once"
+                return rec
+            self._check_slippage(sig, side, fill)
+            self._track(sig, amount, fill)
+            return rec
+        except Exception as exc:
+            log.error("futures order failed for %s: %s", sym, exc)
+            return reject(f"exchange error: {exc}")
+
+    def _place_futures_exits(self, sym: str, entry_side: str, amount: float, stop: float, target: float) -> bool:
+        """Reduce-only stop-loss and take-profit, triggered on the mark price.
+        Returns False if the stop could not be placed."""
+        ex, exit_side = self.exchange, ("sell" if entry_side == "buy" else "buy")
+        common = {"reduceOnly": True, "workingType": "MARK_PRICE"}
+        try:
+            ex.create_order(sym, "market", exit_side, amount, None,
+                            {**common, "stopLossPrice": float(ex.price_to_precision(sym, stop))})
+            log.info("futures stop placed for %s @ %.6g", sym, stop)
+        except Exception as exc:
+            log.error("COULD NOT PLACE FUTURES STOP for %s: %s", sym, exc)
+            return False
+        try:
+            ex.create_order(sym, "market", exit_side, amount, None,
+                            {**common, "takeProfitPrice": float(ex.price_to_precision(sym, target))})
+            log.info("futures take-profit placed for %s @ %.6g", sym, target)
+        except Exception as exc:
+            log.warning("could not place futures take-profit for %s: %s (the stop is in place)", sym, exc)
+        return True
+
+    def _futures_position(self, sym: str) -> tuple[float, str | None]:
+        """(contracts held, "long"/"short") for one perpetual."""
+        for p in self.exchange.fetch_positions([sym]):
+            qty = abs(float(p.get("contracts") or 0))
+            if qty:
+                return qty, p.get("side")
+        return 0.0, None
+
+    def _close_futures(self, sym: str, why: str, qty: float | None = None) -> dict:
+        ex = self.exchange
+        try:
+            ex.cancel_all_orders(sym)
+        except Exception as exc:
+            log.warning("cancel for %s: %s", sym, exc)
+        try:
+            held, side = self._futures_position(sym)
+            qty = held if qty is None else min(qty, held)
+            if qty:
+                ex.create_order(sym, "market", "sell" if side == "long" else "buy", qty, None, {"reduceOnly": True})
+            log.warning("FUTURES EXIT %s: %s, closed %.8g", sym, why, qty or 0)
+            return {"symbol": sym.split(":")[0], "event": f"{why}: closed {qty or 0:g} at market"}
+        except Exception as exc:
+            log.error("FUTURES EXIT FAILED for %s (%s): %s — close it by hand", sym, why, exc)
+            return {"symbol": sym.split(":")[0], "event": f"{why}: close failed ({str(exc)[:100]})", "status": "error"}
+
+    def _manage_futures(self, prices: dict[str, float], book: dict) -> tuple[list[dict], bool]:
+        events, changed = [], False
+        ex = self.exchange
+        for symbol, pos in list(book.items()):
+            sym = self.vsym(symbol)
+            try:
+                held, side = self._futures_position(sym)
+            except Exception as exc:
+                log.warning("exit check for %s skipped: %s", sym, exc)
+                continue
+            if not held:
+                events.append({"symbol": symbol, "event": "closed on the exchange (stop or target filled)"})
+                book.pop(symbol); changed = True
+                continue
+            if time.time() >= pos["close_by"]:
+                events.append(self._close_futures(sym, "time limit reached"))
+                book.pop(symbol); changed = True
+                continue
+            px, long = prices.get(symbol), pos["direction"] == "long"
+            t1 = pos["targets"][0]
+            if px and not pos["tp1_done"] and ((px >= t1) if long else (px <= t1)):
+                try:
+                    market = ex.market(sym)
+                    min_cost = (market.get("limits", {}).get("cost") or {}).get("min") or 0.0
+                    half = float(ex.amount_to_precision(sym, held / 2))
+                    ex.cancel_all_orders(sym)
+                    sold = 0.0
+                    if half * px >= min_cost and (held - half) * px >= min_cost:
+                        ex.create_order(sym, "market", "sell" if long else "buy", half, None, {"reduceOnly": True})
+                        sold = half
+                    rest = float(ex.amount_to_precision(sym, held - sold))
+                    if not self._place_futures_exits(sym, "buy" if long else "sell", rest,
+                                                     pos["entry"], pos["targets"][-1]):
+                        events.append(self._close_futures(sym, "stop could not be re-placed, closed for safety"))
+                        book.pop(symbol); changed = True
+                        continue
+                    what = f"closed half ({sold:g})" if sold else "half would be under the exchange minimum, kept it all"
+                    events.append({"symbol": symbol, "event": f"target 1 hit: {what}; stop moved to entry {pos['entry']:.6g}"})
+                except Exception as exc:
+                    log.error("TARGET 1 HANDLING FAILED for %s: %s — check its stop by hand", sym, exc)
+                    events.append({"symbol": symbol, "event": f"target 1 handling failed ({str(exc)[:100]})", "status": "error"})
+                pos["tp1_done"] = True; changed = True
+        return events, changed
+
     SLIPPAGE_FLOOR_PCT = 0.15   # never alarm on less than this: the reference price can be a minute old
 
     def _check_slippage(self, sig, side: str, fill: float):
@@ -280,16 +452,12 @@ class LiveTrader:
                 continue
             ex = self.exchange
             try:
-                ex.cancel_all_orders(sym)
+                ex.cancel_all_orders(self.vsym(sym))
             except Exception as exc:
                 actions.append({"symbol": sym, "status": "error", "action": "cancel orders", "error": str(exc)[:160]})
             try:
-                if self.cfg.market_type in ("swap", "future"):
-                    for p in ex.fetch_positions([sym]):
-                        qty = abs(float(p.get("contracts") or 0))
-                        if qty:
-                            side = "sell" if p.get("side") == "long" else "buy"
-                            ex.create_order(sym, "market", side, qty, None, {"reduceOnly": True})
+                if self.futures:
+                    self._close_futures(self.vsym(sym), "kill switch")
                 else:
                     base = ex.market(sym)["base"]
                     free = float((ex.fetch_balance().get("free") or {}).get(base) or 0.0)
@@ -411,13 +579,22 @@ class LiveTrader:
 
     def manage_exits(self, prices: dict[str, float]) -> list[dict]:
         """Run every scan. Spot only (the venue holds the stop/target OCO)."""
-        if not self.exchange or self.cfg.market_type in ("swap", "future"):
+        if not self.exchange:
             return []
         events = []
         with self._lock:
             book = self._load_book()
         if not book:
             return []
+        if self.futures:
+            events, changed = self._manage_futures(prices, book)
+            if changed:
+                with self._lock:
+                    self._save_book(book)
+            for e in events:
+                self._record(OrderRecord(datetime.now(timezone.utc).isoformat(), e["symbol"], "close", 0.0, 0.0,
+                                         0.0, "-", e.get("status", "sent"), "exit: " + e["event"]))
+            return events
         ex = self.exchange
         try:
             free_all = ex.fetch_balance().get("free") or {}
@@ -510,7 +687,7 @@ class LiveTrader:
                 positions = self.exchange.fetch_positions()
                 with self._lock:
                     self.open_symbols = {
-                        p["symbol"] for p in positions
+                        p["symbol"].split(":")[0] for p in positions
                         if abs(float(p.get("contracts") or 0)) > 0
                     }
             else:

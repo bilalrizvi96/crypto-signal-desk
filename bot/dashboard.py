@@ -584,16 +584,19 @@ const TRADE_URLS = {
 function tradeButton(s){
   const g=(state.live&&state.live.gate)||{};
   if(!LIVE || !g.enabled || s.action!=="enter") return "";
-  if(s.direction==="short" && (state.market_type||"spot")==="spot") return "";
-  const label=!g.armed?"Buy on Binance (not armed: simulates)":(g.testnet?"Buy on Binance testnet":"Buy on Binance now (real money)");
+  const fut=g.market_type==="swap"||g.market_type==="future";
+  if(s.direction==="short" && !fut) return "";
+  const verb=s.direction==="short"?"Short":"Buy", where=fut?"Binance futures":"Binance";
+  const label=!g.armed?`${verb} on ${where} (not armed: simulates)`:(g.testnet?`${verb} on ${where} testnet`:`${verb} on ${where} now (real money)`);
   return `<button class="primary" data-trade="${esc(s.symbol)}|${esc(s.mode)}" style="margin-right:8px">${esc(label)}</button>`;
 }
 async function placeTrade(btn){
   const [symbol,mode]=btn.dataset.trade.split("|");
   const s=Object.values(state.signals||{}).flat().find(x=>x.symbol===symbol&&x.mode===mode);
   const g=(state.live&&state.live.gate)||{};
-  const msg=`${g.armed&&!g.testnet?"REAL MONEY. ":""}Buy ${s?fmtPrice(s.position_size_units):"?"} ${symbol.split("/")[0]} `+
-    `(about ${s?fmtUsd(s.position_notional):"?"}) at market on Binance?\n\n`+
+  const fut=g.market_type==="swap"||g.market_type==="future";
+  const msg=`${g.armed&&!g.testnet?"REAL MONEY. ":""}${s&&s.direction==="short"?"Short":"Buy"} ${s?fmtPrice(s.position_size_units):"?"} ${symbol.split("/")[0]} `+
+    `(about ${s?fmtUsd(s.position_notional):"?"}) at market on ${fut?"Binance futures, isolated margin, lowest safe leverage (max "+(g.max_leverage||3)+"x)":"Binance"}?\n\n`+
     `Stop: ${s?fmtPrice(s.stop):"?"}   Target: ${s?fmtPrice(s.targets[s.targets.length-1]):"?"}\n`+
     `The stop and target are placed with it. The desk re-checks the setup first and refuses it if anything fails.`;
   if(!confirm(msg)) return;
@@ -601,7 +604,7 @@ async function placeTrade(btn){
   try{
     const r=await fetch("/api/trade",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({symbol,mode})});
     const d=await r.json();
-    alert(d.ok?`Sent ✓  ${symbol}: ${d.order.amount} at ~${fmtPrice(d.order.price)}, stop and target placed.${d.testnet?" (testnet)":""}`
+    alert(d.ok?`Sent ✓  ${symbol}: ${d.order.amount} at ~${fmtPrice(d.order.price)}. ${d.order.reason}. Stop and target placed.${d.testnet?" (testnet)":""}`
              :(d.error||"Not sent"));
     fetchState(false);
   }catch(e){ alert("Could not reach the desk"); }

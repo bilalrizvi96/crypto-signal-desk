@@ -1543,6 +1543,81 @@ def test_safety():
             lt.exchange = None
             lt.cfg.dry_run = True
 
+            # ---- futures: isolated margin, safe leverage, stop on the exchange
+            class FutEx:
+                def __init__(self, free=30.0, fail_stop=False):
+                    self.free, self.fail_stop, self.sent, self.lev, self.mode = free, fail_stop, [], None, None
+                    self.pos = 0.0; self.side = None; self.markets = {"ETH/USDT:USDT": {}}
+                def market(self, sym): return {"limits": {"cost": {"min": 5.0}, "amount": {"min": 0.001}}}
+                def amount_to_precision(self, sym, a): return f"{a:.4f}"
+                def price_to_precision(self, sym, p): return f"{p:.2f}"
+                def fetch_balance(self): return {"free": {"USDT": self.free}}
+                def set_margin_mode(self, m, sym): self.mode = m
+                def set_leverage(self, lev, sym): self.lev = lev
+                def cancel_all_orders(self, sym): self.sent.append(("cancel",))
+                def fetch_positions(self, syms=None):
+                    return [{"symbol": "ETH/USDT:USDT", "contracts": self.pos, "side": self.side}] if self.pos else []
+                def create_order(self, sym, typ, side, qty, price=None, params=None):
+                    params = params or {}
+                    if "stopLossPrice" in params and self.fail_stop:
+                        raise RuntimeError("stop refused")
+                    self.sent.append((side, float(qty), dict(params)))
+                    if not params:                                   # entry
+                        self.pos, self.side = float(qty), ("long" if side == "buy" else "short")
+                    elif params.get("reduceOnly") and not ("stopLossPrice" in params or "takeProfitPrice" in params):
+                        self.pos = max(0.0, self.pos - float(qty))
+                    return {"id": "f1", "average": 2000.0}
+            fl = LiveTrader(LiveCfg(enabled=True, dry_run=False, market_type="swap"),
+                            RiskCfg(account_equity=30, max_notional_per_trade=10, max_leverage=3))
+            fl.log_path, fl.book_path = tmp / "fo.jsonl", tmp / "fbook.json"
+            fl.is_armed = lambda: True
+            fl.exchange = FutEx(free=4.0)
+            short = dict(symbol="ETH/USDT", direction="short", action="enter", mode="position", bucket="large",
+                         entry=2000.0, stop=2100.0, targets=[1800.0, 1600.0], position_size_units=0.004,
+                         timeframes={"entry": "1d"}, max_hold_bars=60, market={"pass": True, "verified": True})
+            check("futures maps ETH/USDT to the perpetual", fl.vsym("ETH/USDT") == "ETH/USDT:USDT")
+            check("leverage stays below the liquidation-safe level", fl.leverage_for(100, 80, 100, 10) is None
+                  and fl.leverage_for(100, 95, 25, 10) == 3)
+            r = fl.submit(SimpleNamespace(**short))
+            ex_ = fl.exchange
+            entry = [x for x in ex_.sent if x[0] == "sell" and not x[2]]
+            stops = [x for x in ex_.sent if "stopLossPrice" in x[2]]
+            tps = [x for x in ex_.sent if "takeProfitPrice" in x[2]]
+            check("a futures short opens with isolated margin and the lowest leverage that fits",
+                  r.status == "sent" and ex_.mode == "isolated" and ex_.lev == 3 and entry, f"{r.reason} lev={ex_.lev}")
+            check("its stop and target go on at once, reduce-only on the mark price",
+                  stops and tps and stops[0][0] == "buy" and stops[0][2]["reduceOnly"]
+                  and stops[0][2]["workingType"] == "MARK_PRICE" and stops[0][2]["stopLossPrice"] == 2100.0)
+            r2 = fl.submit(SimpleNamespace(**{**short, "symbol": "ETH/USDT"}))
+            check("one position per coin on futures too", r2.status == "rejected" and "already" in r2.reason)
+            fl.open_symbols = set()
+            fl.exchange = FutEx(free=4.0, fail_stop=True)
+            r3 = fl.submit(SimpleNamespace(**short))
+            check("if the stop can't be placed the position is closed at once",
+                  "STOP FAILED" in r3.reason and fl.exchange.pos == 0.0, r3.reason)
+            fl.open_symbols = set()
+            fl.exchange = FutEx(free=1.0)
+            r4 = fl.submit(SimpleNamespace(**short))
+            check("a trade that would need unsafe leverage is refused", r4.status == "rejected"
+                  and "safe leverage" in r4.reason, r4.reason)
+            # exits on the perpetual
+            fl.exchange = FutEx(free=10.0); fl.open_symbols = set(); fl.book_path.unlink(missing_ok=True)
+            fl.risk.max_notional_per_trade = 20
+            fl.submit(SimpleNamespace(**{**short, "position_size_units": 0.008}))
+            fx = fl.exchange; fx.sent.clear()
+            fl.manage_exits({"ETH/USDT": 1790.0})
+            orders_ = [x for x in fx.sent if len(x) == 3]
+            closes = [x for x in orders_ if x[2].get("reduceOnly") and "stopLossPrice" not in x[2] and "takeProfitPrice" not in x[2]]
+            new_stop = [x for x in orders_ if "stopLossPrice" in x[2]]
+            check("futures target 1: closes half and moves the stop to entry",
+                  closes and abs(closes[0][1] - 0.004) < 1e-9 and new_stop and new_stop[0][2]["stopLossPrice"] == 2000.0,
+                  str(fx.sent)[:120])
+            book = json.loads(fl.book_path.read_text()); book["ETH/USDT"]["close_by"] = _time.time() - 1
+            fl.book_path.write_text(json.dumps(book))
+            ev = fl.manage_exits({"ETH/USDT": 1850.0})
+            check("futures time limit closes what is left", ev and "time limit" in ev[0]["event"] and fx.pos == 0.0)
+            fl.exchange = None
+
             lt.open_symbols = {"BTC/USDT"}
             lt.sync_positions = lambda: None
             acts = lt.flatten()
