@@ -1330,6 +1330,25 @@ def test_postgres():
 # ---------------------------------------------------------------------------
 def test_safety():
     print("\n[7e] Entry checklist, market checks and circuit breakers")
+    # ---- crypto only: TradFi perpetuals are left out
+    from bot.config import UniverseCfg
+    from bot.data import MarketData
+    md = MarketData.__new__(MarketData)
+    md.cfg = UniverseCfg(market_type="swap", crypto_only=True)
+    md.load_markets = lambda: None
+    mk = lambda u: {"active": True, "quote": "USDT", "swap": True, "base": "X", "info": {"underlyingType": u}}
+    ex = type("E", (), {})(); ex.markets = {"BTC/USDT:USDT": {**mk("COIN"), "base": "BTC"},
+                                           "NVDA/USDT:USDT": {**mk("EQUITY"), "base": "NVDA"},
+                                           "XAU/USDT:USDT": {**mk("COMMODITY"), "base": "XAU"}}
+    md.primary, md.backup, md.banned_until = ex, None, 0.0
+    md.fetch_tickers = lambda: {s: {"quoteVolume": 1e9, "last": 1.0} for s in ex.markets}
+    md.catalog = type("C", (), {"assets": lambda self: {}})()
+    check("crypto only keeps coins and drops stock and gold futures",
+          [r["symbol"] for r in md.market_rows()] == ["BTC/USDT:USDT"])
+    md.cfg.crypto_only = False
+    rows = {r["symbol"]: r["asset_class"] for r in md.market_rows()}
+    check("TradFi futures are labelled stock / commodity",
+          rows.get("NVDA/USDT:USDT") == "stock" and rows.get("XAU/USDT:USDT") == "commodity")
     import shutil
     import tempfile
     import time as _time

@@ -191,7 +191,13 @@ class MarketData:
                 continue
 
             # stable/stable pairs barely move, so their "signals" are noise
-            asset = assets.get(base) or {}
+            asset = dict(assets.get(base) or {})
+            # Binance labels each perpetual: COIN, or EQUITY / HK_EQUITY / COMMODITY for TradFi
+            underlying = (market.get("info") or {}).get("underlyingType")
+            if underlying and underlying != "COIN":
+                asset["asset_class"] = "commodity" if underlying == "COMMODITY" else "stock"
+            if cfg.crypto_only and asset.get("asset_class", "crypto") != "crypto":
+                continue
             if asset.get("asset_class") == "stablecoin" and not include_stable:
                 continue
 

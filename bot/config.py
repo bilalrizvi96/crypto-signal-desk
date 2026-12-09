@@ -25,6 +25,7 @@ class UniverseCfg:
     small_cap_count: int = 10          # how many small caps to actually scan
     min_quote_volume_usd: float = 3_000_000.0   # liquidity floor, skip illiquid junk
     max_spread_pct: float = 0.15       # skip anything with a wider spread than this
+    crypto_only: bool = False          # skip stock and commodity markets (tokenized stocks, TradFi perpetuals)
     include: list[str] = field(default_factory=list)   # always scan these, e.g. ["BTC/USDT"]
     exclude: list[str] = field(default_factory=lambda: [
         # leveraged tokens and stable/stable pairs produce garbage signals
