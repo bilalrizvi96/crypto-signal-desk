@@ -444,6 +444,7 @@ PAGE = r"""<!doctype html>
         <div id="bModesRow"><label>Send testnet orders for</label>
         <div class="modes" id="bModes">
           <label title="Scalping lost money in every backtest, so it is watch-only"><input type="checkbox" value="scalp" data-watch-only="1"> Scalp (watch only)</label>
+          <label title="Practice only until it proves itself in its own trades"><input type="checkbox" value="intraday"> Intraday</label>
           <label><input type="checkbox" value="swing"> Swing</label>
           <label><input type="checkbox" value="position"> Long-term</label>
         </div></div>
@@ -514,6 +515,7 @@ function ago(iso){
 const arrow = d => d==="long"?"↑":(d==="short"?"↓":"→");
 const MODES = {
   scalp:    {label:"Scalp",     hold:"minutes to hours"},
+  intraday: {label:"Intraday",  hold:"hours to a day or two"},
   swing:    {label:"Swing",     hold:"hours to days"},
   position: {label:"Long-term", hold:"weeks to months"},
 };
@@ -579,10 +581,37 @@ function levBlock(s, plan){
 const TRADE_URLS = {
   binance: (b,q)=>`https://www.binance.com/en/trade/${b}_${q}?type=spot`,
 };
+function tradeButton(s){
+  const g=(state.live&&state.live.gate)||{};
+  if(!LIVE || !g.enabled || s.action!=="enter") return "";
+  if(s.direction==="short" && (state.market_type||"spot")==="spot") return "";
+  const label=!g.armed?"Buy on Binance (not armed: simulates)":(g.testnet?"Buy on Binance testnet":"Buy on Binance now (real money)");
+  return `<button class="primary" data-trade="${esc(s.symbol)}|${esc(s.mode)}" style="margin-right:8px">${esc(label)}</button>`;
+}
+async function placeTrade(btn){
+  const [symbol,mode]=btn.dataset.trade.split("|");
+  const s=Object.values(state.signals||{}).flat().find(x=>x.symbol===symbol&&x.mode===mode);
+  const g=(state.live&&state.live.gate)||{};
+  const msg=`${g.armed&&!g.testnet?"REAL MONEY. ":""}Buy ${s?fmtPrice(s.position_size_units):"?"} ${symbol.split("/")[0]} `+
+    `(about ${s?fmtUsd(s.position_notional):"?"}) at market on Binance?\n\n`+
+    `Stop: ${s?fmtPrice(s.stop):"?"}   Target: ${s?fmtPrice(s.targets[s.targets.length-1]):"?"}\n`+
+    `The stop and target are placed with it. The desk re-checks the setup first and refuses it if anything fails.`;
+  if(!confirm(msg)) return;
+  btn.disabled=true; const old=btn.textContent; btn.textContent="Checking and sending…";
+  try{
+    const r=await fetch("/api/trade",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({symbol,mode})});
+    const d=await r.json();
+    alert(d.ok?`Sent ✓  ${symbol}: ${d.order.amount} at ~${fmtPrice(d.order.price)}, stop and target placed.${d.testnet?" (testnet)":""}`
+             :(d.error||"Not sent"));
+    fetchState(false);
+  }catch(e){ alert("Could not reach the desk"); }
+  finally{ btn.disabled=false; btn.textContent=old; }
+}
+document.addEventListener("click",e=>{ const b=e.target.closest&&e.target.closest("[data-trade]"); if(b){ e.preventDefault(); placeTrade(b); } });
 function links(s, exchange){
   const [b,q]=s.symbol.split("/"), ex=(exchange||state.exchange||"binance").toLowerCase();
   const trade=TRADE_URLS[ex];
-  return `<div class="links">
+  return `<div class="links">${tradeButton(s)}
     ${trade?`<a href="${trade(b,q)}" target="_blank" rel="noopener">Trade on ${esc(ex[0].toUpperCase()+ex.slice(1))} ↗</a>`:""}
     <a href="https://www.tradingview.com/chart/?symbol=${encodeURIComponent(ex.toUpperCase()+":"+b+q)}"
       target="_blank" rel="noopener">Chart on TradingView ↗</a>

@@ -76,3 +76,35 @@ any:
 - Fear & Greed
 - the losing-streak pause
 - the slippage alarm
+
+## Intraday mode (1h entries), added 2026-12-09
+
+Entry 1h, confirm 4h, bias 1d; daily trend must agree and RSI must sit on the
+trend's side of 50. About 6 weeks of 1h bars, 36 big coins:
+
+| score | trades | avg R | early → late |
+|---|---|---|---|
+| >= 50 | 641 | +0.101 | +0.072 → +0.152 |
+| **>= 60** | 578 | **+0.151** | +0.129 → +0.189 |
+| >= 70 | 511 | +0.140 | +0.126 → +0.165 |
+
+That window was a falling market, so 95% of these trades were shorts. Spot
+can't place shorts, and the 29 longs are too few to judge. Intraday is
+practice-only until its own record holds up in another kind of market.
+
+## Whole-account simulation (swing + long-term, $100 start, 131 days)
+
+Rules: one trade per coin, risk as a % of current equity, and total money in
+open trades no more than equity × leverage.
+
+| coins / sides | at once | risk | leverage | trades a month | per month | worst drop |
+|---|---|---|---|---|---|---|
+| big coins, longs only (spot) | 3 | 2% | 1× | 20 | +10.6% | 7.6% |
+| big coins, longs only | 5 | 2% | 1× | 24 | +9.1% | 10.0% |
+| big coins, longs only | 5 | 2% | 3× | 29 | +16.2% | 10.8% |
+| big coins, longs only | 8 | 2% | 3× | 38 | +18.8% | 13.6% |
+| all coins, both sides | 8 | 2% | 3× | 68 | +29.0% | 19.1% |
+
+Caveats: the simulation has no coin-history gate and covers one 4½-month
+stretch. It also assumes the desk runs every hour of every day. Expect live
+results to be lower.

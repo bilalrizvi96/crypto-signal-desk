@@ -523,7 +523,7 @@ def test_scan():
     open_before = len(sc.paper.positions)
     one = sc.analyse_one("PUMP/USDT")
     check("analysing one pair returns every mode",
-          {s["mode"] for s in one.get("signals", [])} == {"scalp", "swing", "position"},
+          {s["mode"] for s in one.get("signals", [])} == {"scalp", "intraday", "swing", "position"},
           str(one.get("error", ""))[:60])
     check("analysis includes a scalp fit", bool(one.get("scalp_fit")))
     check("analysed signals carry a success chance",
@@ -1531,12 +1531,42 @@ def test_safety():
         c.post("/api/resume")
         check("resume lets trading start again", not sc.settings.stopped)
         check("the decision log is readable by the owner", c.get("/api/decisions").get_json()["ok"])
+        # ---- one-click trade from a card
+        r = c.post("/api/trade", json={"symbol": "PUMP/USDT", "mode": "swing"}).get_json()
+        check("one-click trade explains that real orders are off when live is off",
+              not r["ok"] and "never trades" in r["error"])
+        real_init = LiveTrader._init_exchange
+        LiveTrader._init_exchange = lambda self: None
+        try:
+            sc.live = LiveTrader(LiveCfg(enabled=True, dry_run=True), sc.cfg.risk)
+            sc.live.log_path = tmp / "orders2.jsonl"
+            sc.live.sync_positions = lambda: None
+            r = c.post("/api/trade", json={"symbol": "PUMP/USDT", "mode": "scalp"}).get_json()
+            check("one-click refuses watch-only scalp", not r["ok"] and "watch-only" in r["error"])
+            fired = next((s for m in sc.scan()["signals"].values() for s in m
+                          if s["action"] == "enter" and s["direction"] == "long" and s["mode"] in ("swing", "position")), None)
+            if fired:
+                r = c.post("/api/trade", json={"symbol": fired["symbol"], "mode": fired["mode"]}).get_json()
+                check("an unarmed desk only simulates the click, and says so",
+                      not r["ok"] and ("Simulated" in r.get("error", "") or "Not sent" in r.get("error", "")),
+                      r.get("error", "")[:90])
+            quiet = next((s for m in sc.last_result()["signals"].values() for s in m
+                          if s["action"] != "enter" and s["mode"] == "swing"), None)
+            if quiet:
+                r = c.post("/api/trade", json={"symbol": quiet["symbol"], "mode": "swing"}).get_json()
+                check("a setup that isn't firing is refused", not r["ok"] and "isn't firing" in r["error"])
+        finally:
+            LiveTrader._init_exchange = real_init
+            sc.live = None
+
         import os as _os
         _os.environ["ADMIN_TOKEN"] = "owner-secret"
         try:
             other = create_app(sc.cfg, sc, Accounts(tmp)).test_client()
             other.post("/api/signup", json={"email": "someone@example.com"})
             check("other users cannot use the kill switch", other.post("/api/kill").status_code == 403)
+            check("other users cannot place trades",
+                  other.post("/api/trade", json={"symbol": "PUMP/USDT", "mode": "swing"}).status_code == 403)
         finally:
             _os.environ.pop("ADMIN_TOKEN", None)
     finally:

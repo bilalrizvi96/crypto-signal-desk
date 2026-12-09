@@ -188,6 +188,16 @@ class Config:
         min_atr_pct=0.10, max_atr_pct=8.0,
         require_not_against_htf=True, require_ema200=True, rsi_rule="zone", observation=True,
     ))
+    # 1h entries: backtested +0.15R a trade on the top coins at score >= 60
+    # (docs/validation.md), but on six weeks of a falling market, nearly all
+    # shorts. Practice only until its own record says otherwise.
+    intraday: ModeCfg = field(default_factory=lambda: ModeCfg(
+        entry_tf="1h", confirm_tf="4h", bias_tf="1d", limit=400,
+        atr_stop_mult=1.4, targets_r=[1.5, 3.0], min_score=60.0,
+        watch_score=40.0, min_adx=20.0, max_hold_bars=36,
+        min_atr_pct=0.3, max_atr_pct=15.0,
+        require_htf_trend=True, rsi_rule="momentum",
+    ))
     swing: ModeCfg = field(default_factory=lambda: ModeCfg(
         entry_tf="4h", confirm_tf="1d", bias_tf="1d", limit=400,
         atr_stop_mult=1.6, targets_r=[1.5, 3.0], min_score=50.0,

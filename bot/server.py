@@ -199,7 +199,7 @@ def create_app(cfg: Config, scanner: Scanner, accounts: Accounts | None = None) 
         data = request.get_json(silent=True) or {}
         symbol = str(data.get("symbol") or "").strip().upper()[:30]
         mode = str(data.get("mode") or "").strip().lower()
-        if not symbol or mode not in ("scalp", "swing", "position"):
+        if not symbol or mode not in ("scalp", "intraday", "swing", "position"):
             return jsonify({"state": "error", "reason": "symbol and mode are required"}), 400
         try:
             return jsonify(scanner.ai_research(symbol, mode))
@@ -240,6 +240,22 @@ def create_app(cfg: Config, scanner: Scanner, accounts: Accounts | None = None) 
         if not admin_allowed():
             return jsonify({"ok": False, "error": "only the desk owner can use the kill switch"}), 403
         return jsonify({"ok": True, **scanner.kill()})
+
+    @app.post("/api/trade")
+    def api_trade():
+        """One-click trade from a card. Owner only; the desk re-checks everything."""
+        if not admin_allowed():
+            return jsonify({"ok": False, "error": "only the desk owner can place trades"}), 403
+        data = request.get_json(silent=True) or {}
+        symbol = str(data.get("symbol") or "").strip().upper()[:30]
+        mode = str(data.get("mode") or "").strip().lower()
+        if not symbol or not mode:
+            return jsonify({"ok": False, "error": "symbol and mode are required"}), 400
+        try:
+            return jsonify(scanner.manual_trade(symbol, mode))
+        except Exception as exc:
+            log.warning("one-click trade failed for %s: %s", symbol, exc)
+            return jsonify({"ok": False, "error": str(exc)[:200]}), 502
 
     @app.post("/api/resume")
     def api_resume():

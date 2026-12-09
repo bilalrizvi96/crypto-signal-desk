@@ -42,7 +42,7 @@ def _candles(df: pd.DataFrame, n: int = 60) -> list[list[float]]:
 
 # how long a fired setup keeps the same entry, stop and targets, in entry bars:
 # a manual trader needs numbers that hold still while they type them in
-LOCK_BARS = {"scalp": 3, "swing": 1, "position": 1}
+LOCK_BARS = {"scalp": 3, "intraday": 2, "swing": 1, "position": 1}
 DECISION_LOG_MAX = 2_000_000     # bytes before decisions.log rolls over
 
 
@@ -104,6 +104,8 @@ class Scanner:
         out = []
         if self.cfg.scalp.enabled:
             out.append(("scalp", self.cfg.scalp))
+        if self.cfg.intraday.enabled:
+            out.append(("intraday", self.cfg.intraday))
         if self.cfg.swing.enabled:
             out.append(("swing", self.cfg.swing))
         if self.cfg.position.enabled:
@@ -488,6 +490,49 @@ class Scanner:
             return self.decision_log.read_text(encoding="utf-8").splitlines()[-limit:][::-1]
         except OSError:
             return []
+
+    def manual_trade(self, symbol: str, mode: str) -> dict:
+        """The owner's one-click trade from a card. The setup is re-read on
+        fresh prices and must pass the same gates as an automatic trade:
+        firing now, coin history, market checks, risk limits, live locks."""
+        def no(msg):
+            return {"ok": False, "error": msg}
+        if not self.live:
+            return no("Real orders are off here. The website never trades; one-click trading works "
+                      "on the desk running on your own computer, with your API key in .env.")
+        if self.settings.stopped:
+            return no("The kill switch is on. Resume trading first.")
+        mcfg = getattr(self.cfg, mode, None)
+        if mcfg is None:
+            return no(f"unknown mode {mode}")
+        if getattr(mcfg, "observation", False):
+            return no(f"{mode} lost money in backtests and is watch-only, so it can't place real orders.")
+        info = self.data.symbol_info(symbol)
+        if info is None:
+            return no(f"{symbol} is not tradable here")
+        signals, _ = self._analyse_symbol(info)
+        sig = next((s for s in signals if s.mode == mode), None)
+        if sig is None or sig.action != "enter":
+            return no("This setup isn't firing any more on fresh prices, so nothing was sent.")
+        hist = sig.history or {}
+        if hist.get("state") == "checking":
+            return no("Still checking this coin's history. Try again in a minute.")
+        if not hist.get("pass", True):
+            return no(f"Coin history says skip: {hist.get('reason', '')}")
+        self._kelly_cap(sig)
+        sig.market = self.checks.check(sig)
+        if not sig.market.get("pass"):
+            return no(f"Market check failed: {sig.market.get('reason', '')}")
+        halted = bool(self.paper and (self.paper.halted_reason or self.paper.paused()))
+        rec = self.live.submit(sig, halted=halted)
+        self._log_decisions([sig], [sig] if rec.status == "sent" else [], False)
+        out = {"ok": rec.status == "sent", "order": rec.to_dict(),
+               "armed": self.live.is_armed(), "testnet": self.cfg.live.testnet}
+        if rec.status != "sent":
+            out["error"] = ("Not sent: " + rec.reason) if rec.status == "rejected" else \
+                ("Simulated only, nothing reached Binance: " + rec.reason)
+        log.warning("one-click trade %s %s: %s (%s)", symbol, mode, rec.status, rec.reason)
+        return out
 
     def kill(self) -> dict:
         """The kill switch: stop opening trades, close the desk's practice

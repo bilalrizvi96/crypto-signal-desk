@@ -16,7 +16,7 @@ from .config import Config, STATE_DIR
 
 log = logging.getLogger("bot.settings")
 
-MODES = ("scalp", "swing", "position")
+MODES = ("scalp", "intraday", "swing", "position")
 
 # name -> (section, type, min, max)
 NUMBERS = {
@@ -64,7 +64,7 @@ class DeskSettings:
         return self.view()
 
     def _apply(self, data: dict, clamp: bool = False):
-        modes = {"scalp": self.cfg.scalp, "swing": self.cfg.swing, "position": self.cfg.position}
+        modes = {m: getattr(self.cfg, m) for m in MODES}
         for target, name, value in parse_changes(data, self.cfg.risk, self.cfg.live, modes, clamp=clamp):
             setattr(target, name, value)
         if "trading_stopped" in data:
