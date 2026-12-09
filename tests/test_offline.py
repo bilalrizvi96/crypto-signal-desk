@@ -1576,6 +1576,11 @@ def test_safety():
                          entry=2000.0, stop=2100.0, targets=[1800.0, 1600.0], position_size_units=0.004,
                          timeframes={"entry": "1d"}, max_hold_bars=60, market={"pass": True, "verified": True})
             check("futures maps ETH/USDT to the perpetual", fl.vsym("ETH/USDT") == "ETH/USDT:USDT")
+            check("a perpetual symbol from a futures scan stays as it is", fl.vsym("ETH/USDT:USDT") == "ETH/USDT:USDT")
+            fl.open_symbols = {"ETH/USDT"}
+            check("a held coin is recognised whichever market the scan reads",
+                  not fl.wants(SimpleNamespace(**{**short, "symbol": "ETH/USDT:USDT"})))
+            fl.open_symbols = set()
             check("leverage stays below the liquidation-safe level", fl.leverage_for(100, 80, 100, 10) is None
                   and fl.leverage_for(100, 95, 25, 10) == 3)
             r = fl.submit(SimpleNamespace(**short))

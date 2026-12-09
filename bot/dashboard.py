@@ -612,7 +612,7 @@ async function placeTrade(btn){
 }
 document.addEventListener("click",e=>{ const b=e.target.closest&&e.target.closest("[data-trade]"); if(b){ e.preventDefault(); placeTrade(b); } });
 function links(s, exchange){
-  const [b,q]=s.symbol.split("/"), ex=(exchange||state.exchange||"binance").toLowerCase();
+  const [b,qq]=s.symbol.split("/"), q=(qq||"").split(":")[0], ex=(exchange||state.exchange||"binance").toLowerCase();
   const trade=TRADE_URLS[ex];
   return `<div class="links">${tradeButton(s)}
     ${trade?`<a href="${trade(b,q)}" target="_blank" rel="noopener">Trade on ${esc(ex[0].toUpperCase()+ex.slice(1))} ↗</a>`:""}
@@ -873,7 +873,7 @@ function card(s, exchange){
   return `<article class="card ${cardCls}">
     <div class="chead">
       <div>
-        <div class="sym">${esc(s.base)}<span class="q">/${esc(s.symbol.split("/")[1]||"")}</span></div>
+        <div class="sym">${esc(s.base)}<span class="q">/${esc((s.symbol.split("/")[1]||"").split(":")[0])}${s.symbol.includes(":")?" perp":""}</span></div>
         ${s.name?`<div style="font-size:11.5px;color:var(--muted)">${esc(s.name)}</div>`:""}
         <div class="badges">
           ${classBadge(s.asset_class)}

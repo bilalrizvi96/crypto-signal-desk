@@ -140,6 +140,11 @@ class LiveTrader:
     def futures(self) -> bool:
         return self.cfg.market_type in ("swap", "future")
 
+    @staticmethod
+    def key(symbol: str) -> str:
+        """One name per coin, whichever market the scan reads: BTC/USDT:USDT -> BTC/USDT."""
+        return symbol.split(":")[0]
+
     def vsym(self, symbol: str) -> str:
         """Scanner symbol (BTC/USDT) to the exchange's (BTC/USDT:USDT on perpetuals)."""
         if not self.futures or ":" in symbol:
@@ -168,7 +173,7 @@ class LiveTrader:
             return (sig.action == "enter" and sig.mode in self.cfg.modes
                     and not (self.cfg.large_caps_only and getattr(sig, "bucket", "large") != "large")
                     and not (spot and sig.direction == "short")
-                    and sig.symbol not in self.open_symbols
+                    and self.key(sig.symbol) not in self.open_symbols
                     and len(self.open_symbols) < self.risk.max_open_positions)
 
     def submit(self, sig, halted: bool = False) -> OrderRecord:
@@ -211,7 +216,7 @@ class LiveTrader:
                 f"notional {notional:.2f} exceeds cap {self.risk.max_notional_per_trade:.2f}"
             )
         with self._lock:
-            if sig.symbol in self.open_symbols:
+            if self.key(sig.symbol) in self.open_symbols:
                 return reject("already holding this symbol")
             if len(self.open_symbols) >= self.risk.max_open_positions:
                 return reject(f"max open positions ({self.risk.max_open_positions}) reached")
@@ -256,7 +261,7 @@ class LiveTrader:
                 sig.symbol, self.cfg.order_type, side, amount
             )
             with self._lock:
-                self.open_symbols.add(sig.symbol)
+                self.open_symbols.add(self.key(sig.symbol))
 
             rec = OrderRecord(
                 now, sig.symbol, side, amount,
@@ -309,7 +314,7 @@ class LiveTrader:
 
             order = ex.create_order(sym, "market", side, amount)
             with self._lock:
-                self.open_symbols.add(sig.symbol)
+                self.open_symbols.add(self.key(sig.symbol))
             fill = float(order.get("average") or order.get("price") or sig.entry)
             rec = OrderRecord(now, sig.symbol, side, amount, fill, cost, sig.mode, "sent",
                               f"futures entry filled, {lev}x isolated",
@@ -390,7 +395,7 @@ class LiveTrader:
                 events.append(self._close_futures(sym, "time limit reached"))
                 book.pop(symbol); changed = True
                 continue
-            px, long = prices.get(symbol), pos["direction"] == "long"
+            px, long = prices.get(symbol) or prices.get(self.vsym(symbol)), pos["direction"] == "long"
             t1 = pos["targets"][0]
             if px and not pos["tp1_done"] and ((px >= t1) if long else (px <= t1)):
                 try:
@@ -570,7 +575,7 @@ class LiveTrader:
         tf = (getattr(sig, "timeframes", None) or {}).get("entry", "4h")
         with self._lock:
             book = self._load_book()
-            book[sig.symbol] = {
+            book[self.key(sig.symbol)] = {
                 "mode": sig.mode, "direction": sig.direction, "entry": fill or sig.entry,
                 "stop": sig.stop, "targets": list(sig.targets), "amount": amount,
                 "opened_at": time.time(),
@@ -619,7 +624,7 @@ class LiveTrader:
                 events.append({"symbol": sym, "event": "closed on the exchange (stop or target filled)"})
                 book.pop(sym); changed = True
                 continue
-            px = prices.get(sym)
+            px = prices.get(sym) or prices.get(self.vsym(sym))
             if time.time() >= pos["close_by"]:
                 events.append(self._exit_all(sym, "time limit reached"))
                 book.pop(sym); changed = True
