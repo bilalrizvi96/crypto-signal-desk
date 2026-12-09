@@ -28,6 +28,7 @@ import json
 import logging
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 from .config import ChecksCfg
@@ -35,6 +36,7 @@ from .config import ChecksCfg
 log = logging.getLogger("bot.checklist")
 
 FNG_URL = "https://api.alternative.me/fng/?limit=1"
+FUNDING_URL = "https://www.okx.com/api/v5/public/funding-rate?instId={inst}"
 
 
 def _item(name: str, ok: bool, note: str, value=None, applied: bool = True) -> dict:
@@ -63,7 +65,6 @@ class MarketChecks:
         self._cache: dict[tuple, tuple[float, dict]] = {}
         self._fng: tuple[float, dict] | None = None
         self._funding: dict[str, tuple[float, float | None]] = {}
-        self._swap = None
 
     # ------------------------------------------------------------- public
     def check(self, sig, order_notional: float | None = None) -> dict:
@@ -185,7 +186,10 @@ class MarketChecks:
         return abs(mine - theirs) / min(mine, theirs) * 100.0
 
     def _funding_rate(self, base: str) -> float | None:
-        if not self.cfg.funding_exchange:
+        """Current perpetual funding for BASE-USDT, straight from OKX's public
+        endpoint. (Loading ccxt's OKX market list for this costs ~80 MB, which
+        is what got the 512 MB host killed.)"""
+        if self.cfg.funding_exchange.lower() != "okx":
             return None
         now = time.time()
         hit = self._funding.get(base)
@@ -193,14 +197,12 @@ class MarketChecks:
             return hit[1]
         rate = None
         try:
-            if self._swap is None:
-                import ccxt
-                self._swap = getattr(ccxt, self.cfg.funding_exchange)(
-                    {"enableRateLimit": True, "timeout": 15000, "options": {"defaultType": "swap"}})
-                self._swap.load_markets()
-            sym = f"{base}/USDT:USDT"
-            if sym in self._swap.markets:
-                rate = float(self._swap.fetch_funding_rate(sym).get("fundingRate"))
+            url = FUNDING_URL.format(inst=urllib.parse.quote(f"{base}-USDT-SWAP"))
+            with urllib.request.urlopen(urllib.request.Request(
+                    url, headers={"User-Agent": "crypto-signal-desk"}), timeout=10) as resp:
+                body = json.loads(resp.read())
+            if body.get("code") == "0" and body.get("data"):
+                rate = float(body["data"][0]["fundingRate"])
         except Exception as exc:
             log.debug("funding for %s unavailable: %s", base, exc)
         self._funding[base] = (now, rate)
