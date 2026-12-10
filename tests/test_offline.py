@@ -1573,7 +1573,8 @@ def test_safety():
                 def fetch_balance(self): return {"free": {"USDT": self.free}}
                 def set_margin_mode(self, m, sym): self.mode = m
                 def set_leverage(self, lev, sym): self.lev = lev
-                def cancel_all_orders(self, sym): self.sent.append(("cancel",))
+                def cancel_all_orders(self, sym, params=None):
+                    self.sent.append(("cancel", (params or {}).get("trigger", False)))
                 def fetch_positions(self, syms=None):
                     return [{"symbol": "ETH/USDT:USDT", "contracts": self.pos, "side": self.side}] if self.pos else []
                 def create_order(self, sym, typ, side, qty, price=None, params=None):
@@ -1640,6 +1641,13 @@ def test_safety():
             fl.book_path.write_text(json.dumps(book))
             ev = fl.manage_exits({"ETH/USDT": 1850.0})
             check("futures time limit closes what is left", ev and "time limit" in ev[0]["event"] and fx.pos == 0.0)
+            check("closing a futures trade also clears its stop/target orders (Binance keeps them apart)",
+                  ("cancel", True) in fx.sent and ("cancel", False) in fx.sent)
+            fl.exchange = FutEx(free=10.0); fl.open_symbols = set(); fl.book_path.unlink(missing_ok=True)
+            fl.submit(SimpleNamespace(**{**short, "position_size_units": 0.008}))
+            fx = fl.exchange; fx.pos = 0.0; fx.sent.clear()                # the stop filled on the exchange
+            fl.manage_exits({"ETH/USDT": 2110.0})
+            check("when the stop fills, the leftover take-profit is cancelled", ("cancel", True) in fx.sent, str(fx.sent))
             # small trades: under the $5 minimum -> the minimum at 20x, stop tightened to the same dollar risk
             tiny = {**short, "position_size_units": 0.0005}          # $1 order, $0.05 risk
             fl.exchange = FutEx(free=4.0); fl.open_symbols = set(); fl.book_path.unlink(missing_ok=True)

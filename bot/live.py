@@ -437,10 +437,7 @@ class LiveTrader:
 
     def _close_futures(self, sym: str, why: str, qty: float | None = None) -> dict:
         ex = self.exchange
-        try:
-            ex.cancel_all_orders(sym)
-        except Exception as exc:
-            log.warning("cancel for %s: %s", sym, exc)
+        self._cancel(sym)
         try:
             held, side = self._futures_position(sym)
             qty = held if qty is None else min(qty, held)
@@ -463,6 +460,7 @@ class LiveTrader:
                 log.warning("exit check for %s skipped: %s", sym, exc)
                 continue
             if not held:
+                self._cancel(sym)                    # the other half of the stop/target pair is still there
                 events.append({"symbol": symbol, "event": "closed on the exchange (stop or target filled)"})
                 book.pop(symbol); changed = True
                 continue
@@ -477,7 +475,7 @@ class LiveTrader:
                     market = ex.market(sym)
                     min_cost = (market.get("limits", {}).get("cost") or {}).get("min") or 0.0
                     half = float(ex.amount_to_precision(sym, held / 2))
-                    ex.cancel_all_orders(sym)
+                    self._cancel(sym)
                     sold = 0.0
                     if half * px >= min_cost and (held - half) * px >= min_cost:
                         ex.create_order(sym, "market", "sell" if long else "buy", half, None, {"reduceOnly": True})
@@ -535,6 +533,8 @@ class LiveTrader:
             ex = self.exchange
             try:
                 ex.cancel_all_orders(self.vsym(sym))
+                if self.futures:
+                    ex.cancel_all_orders(self.vsym(sym), params={"trigger": True})
             except Exception as exc:
                 actions.append({"symbol": sym, "status": "error", "action": "cancel orders", "error": str(exc)[:160]})
             try:
@@ -717,10 +717,18 @@ class LiveTrader:
         return events
 
     def _cancel(self, sym: str):
+        """Cancel every open order on the symbol. On Binance futures, stop and
+        take-profit orders live in a separate conditional-order list that a
+        plain cancel doesn't touch, so that list is cleared too."""
         try:
             self.exchange.cancel_all_orders(sym)
         except Exception as exc:
             log.warning("cancel for %s: %s", sym, exc)
+        if self.futures:
+            try:
+                self.exchange.cancel_all_orders(sym, params={"trigger": True})
+            except Exception as exc:
+                log.warning("cancel stop/target orders for %s: %s", sym, exc)
 
     def _exit_all(self, sym: str, why: str) -> dict:
         ex = self.exchange
