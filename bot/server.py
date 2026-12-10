@@ -252,6 +252,9 @@ def create_app(cfg: Config, scanner: Scanner, accounts: Accounts | None = None) 
         if not symbol or not mode:
             return jsonify({"ok": False, "error": "symbol and mode are required"}), 400
         try:
+            if mode == "scalp":
+                direction = str(data.get("direction") or "").strip().lower()
+                return jsonify(scanner.manual_scalp(symbol, direction))
             return jsonify(scanner.manual_trade(symbol, mode))
         except Exception as exc:
             log.warning("one-click trade failed for %s: %s", symbol, exc)

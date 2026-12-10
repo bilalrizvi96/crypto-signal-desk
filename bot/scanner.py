@@ -541,6 +541,21 @@ class Scanner:
         log.warning("one-click trade %s %s: %s (%s)", symbol, mode, rec.status, rec.reason)
         return out
 
+    def manual_scalp(self, symbol: str, direction: str) -> dict:
+        """The owner's no-stop scalp button: opens the smallest futures order
+        at 20x isolated and leaves the exit to the owner."""
+        if not self.live:
+            return {"ok": False, "error": "Real orders are off here; the scalp button works on the desk on your computer."}
+        if self.settings.stopped:
+            return {"ok": False, "error": "The kill switch is on. Resume trading first."}
+        price = float(self.last_prices.get(symbol) or 0.0)
+        rec = self.live.open_manual(symbol, direction, price)
+        log.warning("scalp button %s %s: %s (%s)", symbol, direction, rec.status, rec.reason)
+        out = {"ok": rec.status == "sent", "order": rec.to_dict(), "testnet": self.cfg.live.testnet}
+        if rec.status != "sent":
+            out["error"] = "Not sent: " + rec.reason
+        return out
+
     def kill(self) -> dict:
         """The kill switch: stop opening trades, close the desk's practice
         trades, and cancel and sell the bot's exchange positions."""

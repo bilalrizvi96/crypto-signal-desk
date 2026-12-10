@@ -583,8 +583,12 @@ const TRADE_URLS = {
 };
 function tradeButton(s){
   const g=(state.live&&state.live.gate)||{};
-  if(!LIVE || !g.enabled || s.action!=="enter") return "";
   const fut=g.market_type==="swap"||g.market_type==="future";
+  if(LIVE && g.enabled && g.armed && fut && s.mode==="scalp" && (s.direction==="long"||s.direction==="short")){
+    const verb=s.direction==="short"?"Short":"Buy";
+    return `<button class="primary" data-scalp="${esc(s.symbol)}|${esc(s.direction)}" style="margin-right:8px;background:#b45309">${verb} scalp 20× — no stop (real money)</button>`;
+  }
+  if(!LIVE || !g.enabled || s.action!=="enter") return "";
   if(s.direction==="short" && !fut) return "";
   const verb=s.direction==="short"?"Short":"Buy", where=fut?"Binance futures":"Binance";
   const label=!g.armed?`${verb} on ${where} (not armed: simulates)`:(g.testnet?`${verb} on ${where} testnet`:`${verb} on ${where} now (real money)`);
@@ -611,6 +615,23 @@ async function placeTrade(btn){
   finally{ btn.disabled=false; btn.textContent=old; }
 }
 document.addEventListener("click",e=>{ const b=e.target.closest&&e.target.closest("[data-trade]"); if(b){ e.preventDefault(); placeTrade(b); } });
+async function placeScalp(btn){
+  const [symbol,direction]=btn.dataset.scalp.split("|");
+  const msg=`REAL MONEY. ${direction==="short"?"Short":"Buy"} about $5 of ${symbol.split("/")[0]} at 20x on Binance futures (isolated margin, about $0.25 margin)?\n\n`+
+    `NO stop and NO target are placed. You close it yourself in the Binance app.\n`+
+    `If you don't, a move of roughly 4% against you liquidates it and the margin is lost.\n`+
+    `The bot will not manage or close this trade, and the kill switch leaves it alone.`;
+  if(!confirm(msg)) return;
+  btn.disabled=true; const old=btn.textContent; btn.textContent="Sending…";
+  try{
+    const r=await fetch("/api/trade",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({symbol,mode:"scalp",direction})});
+    const d=await r.json();
+    alert(d.ok?`Opened ✓  ${symbol}: ${d.order.amount} at ~${fmtPrice(d.order.price)}. ${d.order.reason}. Set your stop in Binance now.`:(d.error||"Not sent"));
+    fetchState(false);
+  }catch(e){ alert("Could not reach the desk"); }
+  finally{ btn.disabled=false; btn.textContent=old; }
+}
+document.addEventListener("click",e=>{ const b=e.target.closest&&e.target.closest("[data-scalp]"); if(b){ e.preventDefault(); placeScalp(b); } });
 function links(s, exchange){
   const [b,qq]=s.symbol.split("/"), q=(qq||"").split(":")[0], ex=(exchange||state.exchange||"binance").toLowerCase();
   const trade=TRADE_URLS[ex];

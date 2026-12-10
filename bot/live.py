@@ -363,6 +363,85 @@ class LiveTrader:
             log.error("futures order failed for %s: %s", sym, exc)
             return reject(f"exchange error: {exc}")
 
+    MANUAL_LEVERAGE = 20      # the no-stop scalp button
+
+    def open_manual(self, symbol: str, direction: str, price: float) -> OrderRecord:
+        """The owner's no-stop scalp button: the exchange-minimum order on
+        isolated margin at MANUAL_LEVERAGE, with no stop or target. It is not
+        put in the bot's book, so the bot's exits and kill switch leave it to
+        you; isolated margin caps the loss at the margin put in."""
+        now = datetime.now(timezone.utc).isoformat()
+        side = "buy" if direction == "long" else "sell"
+        ex, sym = self.exchange, self.vsym(symbol)
+
+        def reject(reason):
+            rec = OrderRecord(now, symbol, side, 0.0, price, 0.0, "scalp", "rejected", reason)
+            self._record(rec)
+            return rec
+        if not self.futures:
+            return reject("the scalp button needs live.market_type swap")
+        if not self.is_armed() or ex is None:
+            return reject("live trading is not armed")
+        if self.paused_reason:
+            return reject(f"exchange orders paused: {self.paused_reason}")
+        if direction not in ("long", "short"):
+            return reject("no direction to trade")
+        try:
+            if sym not in (ex.markets or {}):
+                return reject(f"{sym} has no USDT perpetual")
+            market = ex.market(sym)
+            px = float(ex.fetch_ticker(sym).get("last") or price)
+            min_cost = (market.get("limits", {}).get("cost") or {}).get("min") or 5.0
+            min_amount = (market.get("limits", {}).get("amount") or {}).get("min") or 0.0
+            step = float((market.get("precision") or {}).get("amount") or 0) or 0.0
+            amount = float(ex.amount_to_precision(sym, max(min_cost * 1.02 / px, min_amount)))
+            if amount * px < min_cost * (1 - 1e-9) and step:
+                amount = float(ex.amount_to_precision(sym, amount + step))
+            notional = amount * px
+            if notional > self.risk.max_notional_per_trade * (1 + 1e-9):
+                return reject(f"the minimum order ${notional:.2f} is above max_notional_per_trade")
+            lev = self.MANUAL_LEVERAGE
+            try:
+                lev = min(lev, int(ex.fetch_market_leverage_tiers(sym)[0].get("maxLeverage") or lev))
+            except Exception:
+                pass
+            free = float((ex.fetch_balance().get("free") or {}).get("USDT") or 0.0)
+            if notional / lev > free * 0.95:
+                return reject(f"${notional / lev:.2f} margin is more than the ${free:.2f} free")
+            with self._lock:
+                if self.key(symbol) in self.open_symbols:
+                    return reject("already holding this coin")
+            try:
+                ex.set_margin_mode("isolated", sym)
+            except Exception as exc:
+                if "No need to change" not in str(exc) and "-4046" not in str(exc):
+                    return reject(f"could not set isolated margin: {exc}")
+            try:
+                ex.set_leverage(lev, sym)
+            except Exception as exc:
+                return reject(f"could not set {lev}x leverage: {exc}")
+            order = ex.create_order(sym, "market", side, amount)
+            fill = float(order.get("average") or order.get("price") or px)
+            liq = 0.0
+            try:
+                liq = next((float(p.get("liquidationPrice") or 0) for p in ex.fetch_positions([sym])
+                            if abs(float(p.get("contracts") or 0))), 0.0)
+            except Exception:
+                pass
+            with self._lock:
+                self.open_symbols.add(self.key(symbol))
+                self.hand_symbols.add(self.key(symbol))
+            rec = OrderRecord(now, symbol, side, amount, fill, amount * fill, "scalp", "sent",
+                              f"manual scalp, {lev}x isolated, NO stop: you manage the exit"
+                              + (f"; liquidation at {liq:.6g}" if liq else ""),
+                              exchange_id=str(order.get("id")))
+            self._record(rec)
+            log.warning("MANUAL SCALP: %s %.8g %s at %dx, no stop, liq %s", side, amount, sym, lev, liq or "?")
+            return rec
+        except Exception as exc:
+            log.error("manual scalp failed for %s: %s", sym, exc)
+            return reject(f"exchange error: {exc}")
+
     LIQ_BUFFER = 0.002        # keep the stop this far (fraction of price) inside liquidation
 
     def _small_trade(self, sig, amount, min_cost, free, sym):

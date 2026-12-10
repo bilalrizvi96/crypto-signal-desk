@@ -1684,6 +1684,18 @@ def test_safety():
             st9 = [x for x in fl.exchange.sent if "stopLossPrice" in x[2]]
             check("a coin that liquidates sooner gets less leverage, so the stop keeps its room",
                   fl.exchange.lev == 14 and st9 and st9[0][2]["stopLossPrice"] >= 2040.0, f"{r9.reason} lev={fl.exchange.lev} {st9}")
+            # the no-stop scalp button
+            fl.exchange = FutEx(free=4.0); fl.open_symbols = set(); fl.hand_symbols = set(); fl.book_path.unlink(missing_ok=True)
+            fl.exchange.fetch_ticker = lambda sym: {"last": 2000.0}
+            r10 = fl.open_manual("ETH/USDT", "long", 2000.0)
+            fx = fl.exchange
+            check("the scalp button opens the minimum order at 20x isolated with no stop",
+                  r10.status == "sent" and fx.lev == 20 and fx.mode == "isolated"
+                  and not [x for x in fx.sent if len(x) == 3 and ("stopLossPrice" in x[2] or "takeProfitPrice" in x[2])]
+                  and r10.notional >= 5.0, r10.reason)
+            check("a scalp-button trade is yours: the bot doesn't book it or use a slot for it",
+                  "ETH/USDT" not in fl._load_book() and fl._bot_open() == 0)
+            check("the scalp button refuses a coin already held", fl.open_manual("ETH/USDT", "long", 2000.0).status == "rejected")
             fl.risk.small_trade_leverage = 0
             fl.exchange = None
             fl.exchange = None
@@ -1747,7 +1759,7 @@ def test_safety():
             sc.live.log_path = tmp / "orders2.jsonl"
             sc.live.sync_positions = lambda: None
             r = c.post("/api/trade", json={"symbol": "PUMP/USDT", "mode": "scalp"}).get_json()
-            check("one-click refuses watch-only scalp", not r["ok"] and "watch-only" in r["error"])
+            check("the scalp button refuses when the desk is not on futures", not r["ok"] and "scalp button" in r["error"])
             fired = next((s for m in sc.scan()["signals"].values() for s in m
                           if s["action"] == "enter" and s["direction"] == "long" and s["mode"] in ("swing", "position")), None)
             if fired:
