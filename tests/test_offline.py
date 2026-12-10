@@ -1678,6 +1678,12 @@ def test_safety():
             st7 = [x for x in fl.exchange.sent if "stopLossPrice" in x[2]]
             check("the stop never sits past the real liquidation price",
                   st7 and st7[0][2]["stopLossPrice"] < 2015.0, f"{r7.reason} {st7}")
+            fl.exchange = FutEx(free=4.0); fl.open_symbols = set(); fl.book_path.unlink(missing_ok=True)
+            fl.exchange.fetch_market_leverage_tiers = lambda sym: [{"maxLeverage": 20, "maintenanceMarginRate": 0.025}]
+            r9 = fl.submit(SimpleNamespace(**{**tiny, "position_size_units": 0.0012}))   # $2.40 order, $0.12 risk
+            st9 = [x for x in fl.exchange.sent if "stopLossPrice" in x[2]]
+            check("a coin that liquidates sooner gets less leverage, so the stop keeps its room",
+                  fl.exchange.lev == 14 and st9 and st9[0][2]["stopLossPrice"] >= 2040.0, f"{r9.reason} lev={fl.exchange.lev} {st9}")
             fl.risk.small_trade_leverage = 0
             fl.exchange = None
             fl.exchange = None

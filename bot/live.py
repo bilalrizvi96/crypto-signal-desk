@@ -371,10 +371,22 @@ class LiveTrader:
         position still loses only the planned dollars, and never past where
         that leverage would liquidate. Returns (signal, amount, leverage), or
         the reason it can't."""
-        ex, lev = self.exchange, int(self.risk.small_trade_leverage)
+        import math
+        ex, cap = self.exchange, int(self.risk.small_trade_leverage)
         risk_usd = abs(sig.entry - sig.stop) * amount
         stop_frac = abs(sig.entry - sig.stop) / sig.entry
-        tight = 1.0 / lev - self.MAINT_MARGIN - self.LIQ_BUFFER
+        # room the stop gets at the configured leverage on a coin with the smallest
+        # maintenance margin; coins that liquidate sooner get less leverage, not a tighter stop
+        room = 1.0 / cap - self.MAINT_MARGIN - self.LIQ_BUFFER
+        mmr, tier_max = self.MAINT_MARGIN, cap
+        try:
+            tier = ex.fetch_market_leverage_tiers(sym)[0]
+            mmr = max(mmr, float(tier.get("maintenanceMarginRate") or 0))
+            tier_max = int(tier.get("maxLeverage") or cap)
+        except Exception as exc:
+            log.debug("leverage tiers for %s unavailable: %s", sym, exc)
+        lev = max(1, min(cap, tier_max, math.floor(1.0 / (room + mmr + self.LIQ_BUFFER))))
+        tight = 1.0 / lev - mmr - self.LIQ_BUFFER
         size = min_cost * 1.02 / sig.entry
         step = float((ex.market(sym).get("precision") or {}).get("amount") or 0) or 0.0
         new_amount = float(ex.amount_to_precision(sym, size))
