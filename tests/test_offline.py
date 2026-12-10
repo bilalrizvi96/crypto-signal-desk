@@ -1648,6 +1648,15 @@ def test_safety():
             fx = fl.exchange; fx.pos = 0.0; fx.sent.clear()                # the stop filled on the exchange
             fl.manage_exits({"ETH/USDT": 2110.0})
             check("when the stop fills, the leftover take-profit is cancelled", ("cancel", True) in fx.sent, str(fx.sent))
+            r8 = fl.submit(SimpleNamespace(**{**short, "position_size_units": 0.008}))
+            check("after a stop-out the bot waits before trying the same coin again",
+                  r8.status == "rejected" and "stopped out" in r8.reason and fl.cooling("ETH/USDT:USDT"), r8.reason)
+            check("…and wants() skips it, so the slot goes to other coins", not fl.wants(SimpleNamespace(**short)))
+            fl.cool_path.unlink(missing_ok=True)
+            fl.open_symbols = {"SOL/USDT", "XRP/USDT"}; fl.hand_symbols = {"SOL/USDT", "XRP/USDT"}
+            fl.risk.max_open_positions = 2
+            check("trades you placed by hand don't use up the bot's slots", fl.wants(SimpleNamespace(**short)))
+            fl.hand_symbols = set(); fl.open_symbols = set()
             # small trades: under the $5 minimum -> the minimum at 20x, stop tightened to the same dollar risk
             tiny = {**short, "position_size_units": 0.0005}          # $1 order, $0.05 risk
             fl.exchange = FutEx(free=4.0); fl.open_symbols = set(); fl.book_path.unlink(missing_ok=True)

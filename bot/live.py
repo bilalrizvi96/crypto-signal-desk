@@ -68,6 +68,7 @@ class LiveTrader:
         self.book_path: Path = STATE_DIR / "live_positions.json"   # what the bot opened, for its exits
         self.exchange = None
         self.open_symbols: set[str] = set()
+        self.hand_symbols: set[str] = set()      # held on the exchange but not opened by the bot
         self.blocked_reason: str | None = None
         self.paused_reason: str | None = None     # slippage alarm or kill switch; cleared by resume()
         self.max_slippage_mult = 2.0
@@ -185,7 +186,8 @@ class LiveTrader:
                     and not (self.cfg.large_caps_only and getattr(sig, "bucket", "large") != "large")
                     and not (spot and sig.direction == "short")
                     and self.key(sig.symbol) not in self.open_symbols
-                    and len(self.open_symbols) < self.risk.max_open_positions)
+                    and not self.cooling(sig.symbol)
+                    and self._bot_open() < self.risk.max_open_positions)
 
     def submit(self, sig, halted: bool = False) -> OrderRecord:
         """Place (or simulate) an entry for a fired signal."""
@@ -229,8 +231,12 @@ class LiveTrader:
         with self._lock:
             if self.key(sig.symbol) in self.open_symbols:
                 return reject("already holding this symbol")
-            if len(self.open_symbols) >= self.risk.max_open_positions:
+            if self._bot_open() >= self.risk.max_open_positions:
                 return reject(f"max open positions ({self.risk.max_open_positions}) reached")
+        until = self.cooling(sig.symbol)
+        if until:
+            return reject("stopped out on this coin recently; waiting until "
+                          + datetime.fromtimestamp(until).strftime("%H:%M") + " before trying it again")
 
         if not self.is_armed():
             gate = self.gate_status()
@@ -461,6 +467,12 @@ class LiveTrader:
                 continue
             if not held:
                 self._cancel(sym)                    # the other half of the stop/target pair is still there
+                px = prices.get(symbol) or prices.get(sym)
+                lost = px is None or ((px < pos["entry"]) if pos["direction"] == "long" else (px > pos["entry"]))
+                if lost:
+                    self._start_cooldown(symbol, pos)
+                with self._lock:
+                    self.open_symbols.discard(self.key(symbol))
                 events.append({"symbol": symbol, "event": "closed on the exchange (stop or target filled)"})
                 book.pop(symbol); changed = True
                 continue
@@ -631,6 +643,34 @@ class LiveTrader:
             return False
 
     # ------------------------------------------------------------ exits
+    COOLDOWN_BARS = 6         # after a losing exit, skip the coin for this many entry candles
+
+    def _bot_open(self) -> int:
+        """Positions the bot opened: trades you placed by hand don't use up its slots."""
+        return len(self.open_symbols - self.hand_symbols)
+
+    @property
+    def cool_path(self):
+        return self.book_path.with_name("live_cooldowns.json")
+
+    def cooling(self, symbol: str) -> float:
+        """When the coin's cooldown ends (epoch seconds), or 0 if it isn't cooling down."""
+        try:
+            until = float(json.loads(self.cool_path.read_text()).get(self.key(symbol), 0))
+        except (OSError, ValueError):
+            return 0.0
+        return until if until > time.time() else 0.0
+
+    def _start_cooldown(self, symbol: str, pos: dict):
+        try:
+            cool = json.loads(self.cool_path.read_text())
+        except (OSError, ValueError):
+            cool = {}
+        now = time.time()
+        cool = {k: v for k, v in cool.items() if v > now}
+        cool[self.key(symbol)] = now + self.COOLDOWN_BARS * float(pos.get("tf_seconds") or 4 * 3600)
+        self.cool_path.write_text(json.dumps(cool))
+
     def _load_book(self) -> dict:
         try:
             return json.loads(self.book_path.read_text())
@@ -655,7 +695,7 @@ class LiveTrader:
                 "stop": sig.stop, "targets": list(sig.targets), "amount": amount,
                 "opened_at": time.time(),
                 "close_by": time.time() + int(getattr(sig, "max_hold_bars", 30) or 30) * tf_seconds(tf),
-                "tp1_done": False,
+                "tp1_done": False, "tf_seconds": tf_seconds(tf),
             }
             self._save_book(book)
 
@@ -775,11 +815,11 @@ class LiveTrader:
         try:
             if self.cfg.market_type in ("swap", "future") and self.exchange.has.get("fetchPositions"):
                 positions = self.exchange.fetch_positions()
+                held = {p["symbol"].split(":")[0] for p in positions if abs(float(p.get("contracts") or 0)) > 0}
+                mine = set(self._load_book())
                 with self._lock:
-                    self.open_symbols = {
-                        p["symbol"].split(":")[0] for p in positions
-                        if abs(float(p.get("contracts") or 0)) > 0
-                    }
+                    self.open_symbols = held
+                    self.hand_symbols = held - mine
             else:
                 # a filled spot buy leaves no open order behind, so also count
                 # anything this bot bought that the account still mostly holds —
