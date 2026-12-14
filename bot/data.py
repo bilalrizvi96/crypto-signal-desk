@@ -196,6 +196,9 @@ class MarketData:
             underlying = (market.get("info") or {}).get("underlyingType")
             if underlying and underlying != "COIN":
                 asset["asset_class"] = "commodity" if underlying == "COMMODITY" else "stock"
+            # Bitget flags its stock, ETF and metal perpetuals as real-world assets
+            if str((market.get("info") or {}).get("isRwa", "")).upper() == "YES":
+                asset["asset_class"] = "stock"
             if cfg.crypto_only and asset.get("asset_class", "crypto") != "crypto":
                 continue
             if asset.get("asset_class") == "stablecoin" and not include_stable:
@@ -308,6 +311,11 @@ class MarketData:
             if hit and now - hit[0] < ttl:
                 return hit[1]
 
+        if getattr(self.exchange, "id", "") == "bitget":
+            df = self._bitget_ohlcv(symbol, timeframe, limit)
+            with self._lock:
+                self._ohlcv_cache[key] = (now, df)
+            return df
         raw = self._call("fetch_ohlcv", symbol, timeframe=timeframe, limit=limit)
         if not raw:
             raise RuntimeError(f"no OHLCV returned for {symbol} {timeframe}")
@@ -325,6 +333,66 @@ class MarketData:
 
         with self._lock:
             self._ohlcv_cache[key] = (now, df)
+        return df
+
+    BITGET_WINDOW_DAYS = 90   # Bitget serves at most 90 days of candles per request
+
+    def _bitget_ohlcv(self, symbol: str, timeframe: str, limit: int) -> pd.DataFrame:
+        """Bitget candles: paged in 90-day windows, and weekly bars built from
+        daily ones (its weekly endpoint refuses ranges longer than 90 days)."""
+        import math
+        if timeframe == "1w":
+            daily = self.fetch_ohlcv(symbol, "1d", 2000)
+            df = daily.resample("W-MON", label="left", closed="left").agg(
+                {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna()
+            df = df.iloc[-limit:]
+        else:
+            step = tf_seconds(timeframe) * 1000
+            window = min(self.BITGET_WINDOW_DAYS * 86400 * 1000, 200 * step)
+            end = int(time.time() * 1000) + step
+            prev = getattr(self, "_bitget_full", {}).get((symbol, timeframe))
+            if prev is not None and len(prev) >= limit:
+                # refresh: only the candles since the cached ones, then trim
+                part = self._call("fetch_ohlcv", symbol, timeframe=timeframe,
+                                  since=int(prev.index[-1].timestamp() * 1000), limit=200,
+                                  params={"until": end})
+                if part:
+                    new = pd.DataFrame(part, columns=["ts", "open", "high", "low", "close", "volume"])
+                    new["ts"] = pd.to_datetime(new["ts"], unit="ms", utc=True)
+                    new = new.set_index("ts").astype(float)
+                    df = pd.concat([prev, new])
+                    df = df[~df.index.duplicated(keep="last")].sort_index().iloc[-limit:]
+                    if len(new) < 200:                 # no gap left between cache and now
+                        self._bitget_full[(symbol, timeframe)] = df
+                        df = df.copy()
+                        df.attrs.update(last_bar_open=True, symbol=symbol, timeframe=timeframe)
+                        return df
+            raw, seen = [], set()
+            for _ in range(60):                       # walk back from now, one window at a time
+                start = end - window
+                part = self._call("fetch_ohlcv", symbol, timeframe=timeframe, since=start,
+                                  limit=200, params={"until": end})
+                fresh = [r for r in (part or []) if r[0] not in seen]
+                if not fresh:
+                    break
+                seen.update(r[0] for r in fresh)
+                raw.extend(fresh)
+                if len(raw) >= limit:
+                    break
+                end = min(r[0] for r in fresh)
+            if not raw:
+                raise RuntimeError(f"no OHLCV returned for {symbol} {timeframe}")
+            df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
+            df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+            df = df.set_index("ts").astype(float)
+            df = df[~df.index.duplicated(keep="last")].sort_index().iloc[-limit:]
+            if not hasattr(self, "_bitget_full"):
+                self._bitget_full = {}
+            self._bitget_full[(symbol, timeframe)] = df
+            df = df.copy()
+        df.attrs["last_bar_open"] = True
+        df.attrs["symbol"] = symbol
+        df.attrs["timeframe"] = timeframe
         return df
 
     def fetch_ticker(self, symbol: str) -> dict:

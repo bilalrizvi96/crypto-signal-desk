@@ -1349,6 +1349,11 @@ def test_safety():
     rows = {r["symbol"]: r["asset_class"] for r in md.market_rows()}
     check("TradFi futures are labelled stock / commodity",
           rows.get("NVDA/USDT:USDT") == "stock" and rows.get("XAU/USDT:USDT") == "commodity")
+    md.cfg.crypto_only = True
+    ex.markets = {"SOL/USDT:USDT": {"active": True, "quote": "USDT", "swap": True, "base": "SOL", "info": {"isRwa": "NO"}},
+                  "TSLA/USDT:USDT": {"active": True, "quote": "USDT", "swap": True, "base": "TSLA", "info": {"isRwa": "YES"}}}
+    check("Bitget's stock / metal futures (isRwa) are left out too",
+          [r["symbol"] for r in md.market_rows()] == ["SOL/USDT:USDT"])
     import shutil
     import tempfile
     import time as _time
