@@ -588,7 +588,7 @@ def test_config_and_gating():
     env_before = dict(os.environ)
     # read config.yaml without the local .env: tests must never see real keys
     cfg_file = load_config(use_env_file=False)
-    check("config.yaml loads", cfg_file.universe.exchange in ("binance", "bybit", "okx",
+    check("config.yaml loads", cfg_file.universe.exchange in ("binance", "bitget", "bybit", "okx",
                                                               "kraken", "kucoin"),
           cfg_file.universe.exchange)
     check("scalp uses fast timeframes", cfg_file.scalp.entry_tf in ("1m", "3m", "5m", "15m"),
@@ -1701,6 +1701,12 @@ def test_safety():
             check("a scalp-button trade is yours: the bot doesn't book it or use a slot for it",
                   "ETH/USDT" not in fl._load_book() and fl._bot_open() == 0)
             check("the scalp button refuses a coin already held", fl.open_manual("ETH/USDT", "long", 2000.0).status == "rejected")
+            fl.exchange = FutEx(free=4.0); fl.open_symbols = set(); fl.book_path.unlink(missing_ok=True)
+            fl.cool_path.unlink(missing_ok=True)
+            fl.risk.small_trade_leverage = 20; fl.risk.max_notional_per_trade = 5.0
+            r11 = fl.submit(SimpleNamespace(**tiny))
+            check("a $5 size cap still allows the exchange's $5 minimum order", r11.status == "sent", r11.reason)
+            fl.risk.max_notional_per_trade = 20; fl.risk.small_trade_leverage = 0
             # Bitget: every order says isolated, stops are position stop-losses on the mark price
             bg = LiveTrader(LiveCfg(enabled=True, dry_run=False, market_type="swap", exchange="bitget"),
                             RiskCfg(account_equity=30, max_notional_per_trade=10, max_leverage=3))

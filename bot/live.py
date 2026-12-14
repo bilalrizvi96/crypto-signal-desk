@@ -408,6 +408,12 @@ class LiveTrader:
             return f"could not set {lev}x leverage on {sym}: {exc}"
         return None
 
+    def _min_order(self, min_cost: float) -> float:
+        """The order to send for "the exchange minimum": 2% over it so price
+        drift doesn't push it under, unless that would break the size cap."""
+        cushioned = min_cost * 1.02
+        return cushioned if cushioned <= self.risk.max_notional_per_trade else min_cost
+
     MANUAL_LEVERAGE = 20      # the no-stop scalp button
 
     def open_manual(self, symbol: str, direction: str, price: float) -> OrderRecord:
@@ -439,7 +445,7 @@ class LiveTrader:
             min_cost = (market.get("limits", {}).get("cost") or {}).get("min") or 5.0
             min_amount = (market.get("limits", {}).get("amount") or {}).get("min") or 0.0
             step = float((market.get("precision") or {}).get("amount") or 0) or 0.0
-            amount = float(ex.amount_to_precision(sym, max(min_cost * 1.02 / px, min_amount)))
+            amount = float(ex.amount_to_precision(sym, max(self._min_order(min_cost) / px, min_amount)))
             if amount * px < min_cost * (1 - 1e-9) and step:
                 amount = float(ex.amount_to_precision(sym, amount + step))
             notional = amount * px
@@ -505,7 +511,7 @@ class LiveTrader:
             log.debug("leverage tiers for %s unavailable: %s", sym, exc)
         lev = max(1, min(cap, tier_max, math.floor(1.0 / (room + mmr + self.LIQ_BUFFER))))
         tight = 1.0 / lev - mmr - self.LIQ_BUFFER
-        size = min_cost * 1.02 / sig.entry
+        size = self._min_order(min_cost) / sig.entry
         step = float((ex.market(sym).get("precision") or {}).get("amount") or 0) or 0.0
         new_amount = float(ex.amount_to_precision(sym, size))
         if new_amount * sig.entry < min_cost * (1 - 1e-9) and step:
