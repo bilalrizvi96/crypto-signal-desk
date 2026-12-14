@@ -581,6 +581,7 @@ function levBlock(s, plan){
 const TRADE_URLS = {
   binance: (b,q)=>`https://www.binance.com/en/trade/${b}_${q}?type=spot`,
 };
+function venueName(){ const e=(((state.live||{}).gate||{}).exchange||"binance"); return e[0].toUpperCase()+e.slice(1); }
 function tradeButton(s){
   const g=(state.live&&state.live.gate)||{};
   const fut=g.market_type==="swap"||g.market_type==="future";
@@ -590,7 +591,7 @@ function tradeButton(s){
   }
   if(!LIVE || !g.enabled || s.action!=="enter") return "";
   if(s.direction==="short" && !fut) return "";
-  const verb=s.direction==="short"?"Short":"Buy", where=fut?"Binance futures":"Binance";
+  const verb=s.direction==="short"?"Short":"Buy", where=fut?venueName()+" futures":venueName();
   const label=!g.armed?`${verb} on ${where} (not armed: simulates)`:(g.testnet?`${verb} on ${where} testnet`:`${verb} on ${where} now (real money)`);
   return `<button class="primary" data-trade="${esc(s.symbol)}|${esc(s.mode)}" style="margin-right:8px">${esc(label)}</button>`;
 }
@@ -600,7 +601,7 @@ async function placeTrade(btn){
   const g=(state.live&&state.live.gate)||{};
   const fut=g.market_type==="swap"||g.market_type==="future";
   const msg=`${g.armed&&!g.testnet?"REAL MONEY. ":""}${s&&s.direction==="short"?"Short":"Buy"} ${s?fmtPrice(s.position_size_units):"?"} ${symbol.split("/")[0]} `+
-    `(about ${s?fmtUsd(s.position_notional):"?"}) at market on ${fut?"Binance futures, isolated margin, lowest safe leverage (max "+(g.max_leverage||3)+"x)":"Binance"}?\n\n`+
+    `(about ${s?fmtUsd(s.position_notional):"?"}) at market on ${fut?venueName()+" futures, isolated margin, lowest safe leverage (max "+(g.max_leverage||3)+"x)":venueName()}?\n\n`+
     `Stop: ${s?fmtPrice(s.stop):"?"}   Target: ${s?fmtPrice(s.targets[s.targets.length-1]):"?"}\n`+
     `The stop and target are placed with it. The desk re-checks the setup first and refuses it if anything fails.`;
   if(!confirm(msg)) return;
@@ -617,8 +618,8 @@ async function placeTrade(btn){
 document.addEventListener("click",e=>{ const b=e.target.closest&&e.target.closest("[data-trade]"); if(b){ e.preventDefault(); placeTrade(b); } });
 async function placeScalp(btn){
   const [symbol,direction]=btn.dataset.scalp.split("|");
-  const msg=`REAL MONEY. ${direction==="short"?"Short":"Buy"} about $5 of ${symbol.split("/")[0]} at 20x on Binance futures (isolated margin, about $0.25 margin)?\n\n`+
-    `NO stop and NO target are placed. You close it yourself in the Binance app.\n`+
+  const msg=`REAL MONEY. ${direction==="short"?"Short":"Buy"} about $5 of ${symbol.split("/")[0]} at 20x on ${venueName()} futures (isolated margin, about $0.25 margin)?\n\n`+
+    `NO stop and NO target are placed. You close it yourself in the ${venueName()} app.\n`+
     `If you don't, a move of roughly 4% against you liquidates it and the margin is lost.\n`+
     `The bot will not manage or close this trade, and the kill switch leaves it alone.`;
   if(!confirm(msg)) return;
@@ -626,7 +627,7 @@ async function placeScalp(btn){
   try{
     const r=await fetch("/api/trade",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({symbol,mode:"scalp",direction})});
     const d=await r.json();
-    alert(d.ok?`Opened ✓  ${symbol}: ${d.order.amount} at ~${fmtPrice(d.order.price)}. ${d.order.reason}. Set your stop in Binance now.`:(d.error||"Not sent"));
+    alert(d.ok?`Opened ✓  ${symbol}: ${d.order.amount} at ~${fmtPrice(d.order.price)}. ${d.order.reason}. Set your stop in ${venueName()} now.`:(d.error||"Not sent"));
     fetchState(false);
   }catch(e){ alert("Could not reach the desk"); }
   finally{ btn.disabled=false; btn.textContent=old; }

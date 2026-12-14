@@ -109,6 +109,7 @@ class LiveCfg:
     market_type: str = "spot"
     api_key_env: str = "EXCHANGE_API_KEY"
     api_secret_env: str = "EXCHANGE_API_SECRET"
+    api_password_env: str = "EXCHANGE_API_PASSWORD"   # the API passphrase Bitget, OKX and KuCoin ask for
     testnet: bool = True
     dry_run: bool = True               # log the order instead of sending it
     order_type: str = "market"

@@ -119,6 +119,12 @@ class LiveTrader:
 
             klass = getattr(ccxt, self.cfg.exchange.lower())
             opts = {"apiKey": key, "secret": secret, "enableRateLimit": True}
+            password = os.getenv(self.cfg.api_password_env)
+            if password:
+                opts["password"] = password
+            elif self.cfg.exchange.lower() in ("bitget", "okx", "kucoin", "kucoinfutures"):
+                self.blocked_reason = f"{self.cfg.exchange} needs the API passphrase in ${self.cfg.api_password_env}"
+                return
             if self.cfg.market_type in ("swap", "future"):
                 opts["options"] = {"defaultType": "swap"}
             ex = klass(opts)
@@ -129,6 +135,12 @@ class LiveTrader:
                     self.blocked_reason = f"{self.cfg.exchange} has no sandbox in ccxt"
                     return
             ex.load_markets()
+            if self.bitget and self.futures:
+                try:                       # the bot's orders assume one-way positions
+                    ex.set_position_mode(False)
+                except Exception as exc:
+                    log.warning("could not switch Bitget to one-way position mode (%s); "
+                                "if orders fail, set one-way mode in Bitget's futures settings", exc)
             # sync_positions lists every open order once a scan; ccxt refuses
             # that without an explicit opt-in to the heavier rate-limit weight
             ex.options.setdefault("fetchOpenOrders", {})["warnWithoutSymbol"] = False
@@ -331,17 +343,11 @@ class LiveTrader:
                 return reject(f"order ${cost:.2f} needs more than the safe leverage for a "
                               f"{abs(sig.entry - sig.stop) / sig.entry * 100:.1f}% stop "
                               f"with ${free:.2f} free in the futures wallet")
-            try:
-                ex.set_margin_mode("isolated", sym)
-            except Exception as exc:                 # "no need to change" comes back as an error
-                if "No need to change" not in str(exc) and "-4046" not in str(exc):
-                    return reject(f"could not set isolated margin: {exc}")
-            try:
-                ex.set_leverage(lev, sym)
-            except Exception as exc:
-                return reject(f"could not set {lev}x leverage on {sym}: {exc}")
+            problem = self._prep_futures(sym, lev, sig.direction)
+            if problem:
+                return reject(problem)
 
-            order = ex.create_order(sym, "market", side, amount)
+            order = ex.create_order(sym, "market", side, amount, None, self._open_params())
             with self._lock:
                 self.open_symbols.add(self.key(sig.symbol))
             fill = float(order.get("average") or order.get("price") or sig.entry)
@@ -362,6 +368,45 @@ class LiveTrader:
         except Exception as exc:
             log.error("futures order failed for %s: %s", sym, exc)
             return reject(f"exchange error: {exc}")
+
+    # ---- exchange differences (Binance and Bitget USDT perpetuals)
+    @property
+    def bitget(self) -> bool:
+        return self.cfg.exchange.lower() == "bitget"
+
+    def _open_params(self) -> dict:
+        # Bitget fills an order on cross margin unless each order says isolated
+        return {"marginMode": "isolated"} if (self.bitget and self.futures) else {}
+
+    def _close_params(self) -> dict:
+        return {"reduceOnly": True, **self._open_params()}
+
+    def _exit_params(self) -> dict:
+        if self.bitget:            # position stop-loss / take-profit, triggered on the mark price
+            return {"triggerType": "mark_price"}
+        return {"reduceOnly": True, "workingType": "MARK_PRICE"}
+
+    def _trigger_cancel_params(self) -> dict:
+        if self.bitget:
+            return {"trigger": True, "planType": "profit_loss"}
+        return {"trigger": True}
+
+    def _prep_futures(self, sym: str, lev: int, direction: str) -> str | None:
+        """Isolated margin and the leverage, before an entry. The reason it
+        can't, or None."""
+        ex = self.exchange
+        try:
+            ex.set_margin_mode("isolated", sym)
+        except Exception as exc:                 # "already isolated" comes back as an error
+            text = str(exc)
+            if not any(m in text for m in ("No need to change", "-4046", "same", "40872")):
+                return f"could not set isolated margin: {exc}"
+        params = {"holdSide": direction, "marginMode": "isolated"} if self.bitget else {}
+        try:
+            ex.set_leverage(lev, sym, params) if params else ex.set_leverage(lev, sym)
+        except Exception as exc:
+            return f"could not set {lev}x leverage on {sym}: {exc}"
+        return None
 
     MANUAL_LEVERAGE = 20      # the no-stop scalp button
 
@@ -411,16 +456,10 @@ class LiveTrader:
             with self._lock:
                 if self.key(symbol) in self.open_symbols:
                     return reject("already holding this coin")
-            try:
-                ex.set_margin_mode("isolated", sym)
-            except Exception as exc:
-                if "No need to change" not in str(exc) and "-4046" not in str(exc):
-                    return reject(f"could not set isolated margin: {exc}")
-            try:
-                ex.set_leverage(lev, sym)
-            except Exception as exc:
-                return reject(f"could not set {lev}x leverage: {exc}")
-            order = ex.create_order(sym, "market", side, amount)
+            problem = self._prep_futures(sym, lev, direction)
+            if problem:
+                return reject(problem)
+            order = ex.create_order(sym, "market", side, amount, None, self._open_params())
             fill = float(order.get("average") or order.get("price") or px)
             liq = 0.0
             try:
@@ -508,7 +547,7 @@ class LiveTrader:
         """Reduce-only stop-loss and take-profit, triggered on the mark price.
         Returns False if the stop could not be placed."""
         ex, exit_side = self.exchange, ("sell" if entry_side == "buy" else "buy")
-        common = {"reduceOnly": True, "workingType": "MARK_PRICE"}
+        common = self._exit_params()
         try:
             ex.create_order(sym, "market", exit_side, amount, None,
                             {**common, "stopLossPrice": float(ex.price_to_precision(sym, stop))})
@@ -539,7 +578,7 @@ class LiveTrader:
             held, side = self._futures_position(sym)
             qty = held if qty is None else min(qty, held)
             if qty:
-                ex.create_order(sym, "market", "sell" if side == "long" else "buy", qty, None, {"reduceOnly": True})
+                ex.create_order(sym, "market", "sell" if side == "long" else "buy", qty, None, self._close_params())
             log.warning("FUTURES EXIT %s: %s, closed %.8g", sym, why, qty or 0)
             return {"symbol": sym.split(":")[0], "event": f"{why}: closed {qty or 0:g} at market"}
         except Exception as exc:
@@ -581,7 +620,7 @@ class LiveTrader:
                     self._cancel(sym)
                     sold = 0.0
                     if half * px >= min_cost and (held - half) * px >= min_cost:
-                        ex.create_order(sym, "market", "sell" if long else "buy", half, None, {"reduceOnly": True})
+                        ex.create_order(sym, "market", "sell" if long else "buy", half, None, self._close_params())
                         sold = half
                     rest = float(ex.amount_to_precision(sym, held - sold))
                     if not self._place_futures_exits(sym, "buy" if long else "sell", rest,
@@ -637,7 +676,7 @@ class LiveTrader:
             try:
                 ex.cancel_all_orders(self.vsym(sym))
                 if self.futures:
-                    ex.cancel_all_orders(self.vsym(sym), params={"trigger": True})
+                    ex.cancel_all_orders(self.vsym(sym), params=self._trigger_cancel_params())
             except Exception as exc:
                 actions.append({"symbol": sym, "status": "error", "action": "cancel orders", "error": str(exc)[:160]})
             try:
@@ -857,7 +896,7 @@ class LiveTrader:
             log.warning("cancel for %s: %s", sym, exc)
         if self.futures:
             try:
-                self.exchange.cancel_all_orders(sym, params={"trigger": True})
+                self.exchange.cancel_all_orders(sym, params=self._trigger_cancel_params())
             except Exception as exc:
                 log.warning("cancel stop/target orders for %s: %s", sym, exc)
 

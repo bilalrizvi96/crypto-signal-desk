@@ -1572,7 +1572,7 @@ def test_safety():
                 def price_to_precision(self, sym, p): return f"{p:.2f}"
                 def fetch_balance(self): return {"free": {"USDT": self.free}}
                 def set_margin_mode(self, m, sym): self.mode = m
-                def set_leverage(self, lev, sym): self.lev = lev
+                def set_leverage(self, lev, sym, params=None): self.lev = lev; self.lev_params = params
                 def cancel_all_orders(self, sym, params=None):
                     self.sent.append(("cancel", (params or {}).get("trigger", False)))
                 def fetch_positions(self, syms=None):
@@ -1696,6 +1696,25 @@ def test_safety():
             check("a scalp-button trade is yours: the bot doesn't book it or use a slot for it",
                   "ETH/USDT" not in fl._load_book() and fl._bot_open() == 0)
             check("the scalp button refuses a coin already held", fl.open_manual("ETH/USDT", "long", 2000.0).status == "rejected")
+            # Bitget: every order says isolated, stops are position stop-losses on the mark price
+            bg = LiveTrader(LiveCfg(enabled=True, dry_run=False, market_type="swap", exchange="bitget"),
+                            RiskCfg(account_equity=30, max_notional_per_trade=10, max_leverage=3))
+            bg.log_path, bg.book_path = tmp / "bg.jsonl", tmp / "bgbook.json"
+            bg.is_armed = lambda: True
+            bg.exchange = FutEx(free=10.0)
+            entry_seen = []
+            _orig = bg.exchange.create_order
+            def _spy(sym, typ, side, qty, price=None, params=None, _o=_orig):
+                entry_seen.append(dict(params or {}))
+                return _o(sym, typ, side, qty, price, None if params == {"marginMode": "isolated"} else params)
+            bg.exchange.create_order = _spy
+            rb = bg.submit(SimpleNamespace(**short))
+            check("Bitget entries are sent as isolated margin (Bitget defaults to cross)",
+                  rb.status == "sent" and entry_seen and entry_seen[0] == {"marginMode": "isolated"}, rb.reason)
+            check("Bitget stops trigger on the mark price", any(p.get("triggerType") == "mark_price"
+                  and "stopLossPrice" in p for p in entry_seen), str(entry_seen))
+            check("Bitget leverage is set for the position's side", bg.exchange.lev_params
+                  and bg.exchange.lev_params.get("holdSide") == "short")
             fl.risk.small_trade_leverage = 0
             fl.exchange = None
             fl.exchange = None
